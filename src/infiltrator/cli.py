@@ -20,7 +20,7 @@ from infiltrator.dat import DEFAULT_EMULATOR, FBNEO, IS_BIOS, Dat
 from infiltrator.dats import Wanted, load_dats, wanted_for
 from infiltrator.library import emulator_dir, move_flat_library
 from infiltrator.metadata import load_metadata
-from infiltrator.names import set_label, title
+from infiltrator.names import Key, set_label, title
 from infiltrator.personas import (
     GAMEPAD,
     LIGHT_GUN,
@@ -44,6 +44,7 @@ from infiltrator.shelf import (
     settle_emulators,
 )
 from infiltrator.sieve import SieveReport, rebuild_library, run_sieve
+from infiltrator.sizes import Spend, TooBig, bios_paid_for, human, shelf_ledger
 from infiltrator.standins import families_titled, standins
 from infiltrator.tv import preflight, publish_tv, shown_emulators, tell_romm
 
@@ -108,8 +109,8 @@ def _give_up(err: Exception, verbose: bool, code: int = 1) -> typer.Exit:
 def _or_try_again_later(verbose: bool) -> Iterator[None]:
     try:
         yield
-    except typer.Exit:
-        raise
+    except (typer.Exit, TooBig):
+        raise  # a size refusal is the person's answer, not something to try again later
     except Exception as err:
         raise _give_up(err, verbose) from err
 
@@ -137,10 +138,12 @@ def _top_up(settings: Settings, conn: sqlite3.Connection, who: Persona) -> None:
     settle_emulators(conn, who, shown)
     since = demo_since(conn)
     if since is None:
-        fill_shelf(conn, who, settings.shelf_size, emulators=shown)
+        fill_shelf(conn, who, settings.shelf_size, emulators=shown, budget=settings.budget)
     else:
         arrived = arrived_since(conn, DEFAULT_EMULATOR, since)
-        fill_demo_shelf(conn, who, settings.shelf_size, arrived, emulators=shown)
+        fill_demo_shelf(
+            conn, who, settings.shelf_size, arrived, emulators=shown, budget=settings.budget
+        )
 
 
 def _tell_romm_or_shrug(settings: Settings, conn: sqlite3.Connection, verbose: bool) -> None:
@@ -308,7 +311,7 @@ def play(persona: str, new: New = False, days: Days = None, verbose: Verbose = F
         set_tv_persona(conn, persona)
         shown = shown_emulators(settings)
         settle_emulators(conn, who, shown)
-        fill_shelf(conn, who, settings.shelf_size, emulators=shown)
+        fill_shelf(conn, who, settings.shelf_size, emulators=shown, budget=settings.budget)
         publish_tv(settings, dats, conn)
     _tell_romm_or_shrug(settings, conn, verbose)
     shelf_show(persona)
@@ -330,7 +333,9 @@ def _play_new(persona: str, days: int, verbose: bool) -> None:
         preflight(settings)
         arrived = arrived_since(conn, DEFAULT_EMULATOR, since)
         shown = shown_emulators(settings)
-        if not demo_shelf(conn, who, settings.shelf_size, arrived, emulators=shown):
+        if not demo_shelf(
+            conn, who, settings.shelf_size, arrived, emulators=shown, budget=settings.budget
+        ):
             typer.echo(f"Nothing new for {persona} in {_window_words(days)}.")
             return
         settle_emulators(conn, who, shown)  # a set of an emulator the TV can't show goes too
@@ -375,13 +380,42 @@ def shelf_show(persona: str) -> None:
         typer.echo(row["title"])
 
 
+def _key(row: sqlite3.Row) -> Key:
+    return (row["emulator"], row["set_name"])
+
+
+def _size_lines(rows: list[sqlite3.Row], book: Spend) -> list[tuple[str, int]]:
+    """A line per shelved game, then the BIOS sets they need: everything the TV is holding."""
+    games = [(row["title"] or set_label(*_key(row)), row["size_bytes"] or 0) for row in rows]
+    bios = bios_paid_for(book, [_key(row) for row in rows])
+    return games + [(f"{set_label(*k)} (BIOS)", book.size(k)) for k in bios]
+
+
+@shelf_app.command("size")
+def shelf_size(persona: str) -> None:
+    """How much of the TV this shelf takes, game by game, against the budget."""
+    settings = _settings()
+    conn = _db(settings)
+    _persona(conn, persona)
+    rows = current_shelf(conn, persona)
+    if not rows:
+        typer.echo("The shelf is empty. Try: infiltrator shelf build " + persona)
+    book = shelf_ledger(conn, persona, settings.budget)
+    lines = _size_lines(rows, book)
+    width = max(len("Total"), *(len(name) for name, _size in lines or [("", 0)]))
+    for name, size in lines:
+        typer.echo(f"{name.ljust(width)}  {human(size).rjust(8)}")
+    budget = human(settings.budget.shelf)
+    typer.echo(f"{'Total'.ljust(width)}  {human(book.total).rjust(8)}  of {budget}")
+
+
 @shelf_app.command("build")
 def shelf_build(persona: str) -> None:
     settings = _settings()
     conn = _db(settings)
     who = _persona(conn, persona)
     with _changing_shelf(settings, conn, who) as shown:
-        build_shelf(conn, who, settings.shelf_size, emulators=shown)
+        build_shelf(conn, who, settings.shelf_size, emulators=shown, budget=settings.budget)
     _tell_romm_or_shrug(settings, conn, verbose=False)
     shelf_show(persona)
 
@@ -393,7 +427,9 @@ def shelf_rotate(persona: str, count: Annotated[int, typer.Option(min=1)] = 1) -
     conn = _db(settings)
     who = _persona(conn, persona)
     with _changing_shelf(settings, conn, who) as shown:
-        out, incoming = rotate(conn, who, settings.shelf_size, count, emulators=shown)
+        out, incoming = rotate(
+            conn, who, settings.shelf_size, count, emulators=shown, budget=settings.budget
+        )
     if not incoming:
         typer.echo("Nothing new to rotate in.")
     _echo_moves(conn, out, incoming)
@@ -435,7 +471,12 @@ def shelf_add(persona: str, title: str) -> None:
     who = _persona(conn, persona)
     try:
         with _changing_shelf(settings, conn, who) as shown:
-            out, incoming = add(conn, who, title, settings.shelf_size, emulators=shown)
+            out, incoming = add(
+                conn, who, title, settings.shelf_size, emulators=shown, budget=settings.budget
+            )
+    except TooBig as err:
+        typer.echo(str(err))
+        raise typer.Exit(1) from err
     except typer.Exit:
         _echo_awaited_bios(settings, conn, title)
         raise

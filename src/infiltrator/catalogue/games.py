@@ -25,7 +25,7 @@ from infiltrator.standins import stands_in_for
 
 IDENTITY_COLUMNS = (
     "emulator, set_name, parent, family, description, title, year, manufacturer, is_bios, path, "
-    "synced_at"
+    "synced_at, size_bytes, bios_set"
 )
 PLAY_COLUMNS = (
     "language, mature, genre, players, control, buttons, quality_tier, "
@@ -47,7 +47,13 @@ def verified_sets(folder: Path, dat: Dat) -> list[Game]:
     return games
 
 
+def _bios_name(game: Game, dat: Dat) -> str | None:
+    bios = dat.bios_of(game)
+    return bios.name if bios else None
+
+
 def _identity(game: Game, dat: Dat, path: Path, now: str, family: str | None = None) -> tuple:
+    """What the set is, where it is, and what holding it costs: its own bytes and its BIOS's."""
     return (
         dat.emulator,
         game.name,
@@ -60,6 +66,8 @@ def _identity(game: Game, dat: Dat, path: Path, now: str, family: str | None = N
         int(game.is_bios),
         str(path),
         now,
+        path.stat().st_size,
+        _bios_name(game, dat),
     )
 
 

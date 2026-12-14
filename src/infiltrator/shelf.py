@@ -6,6 +6,11 @@ choice is written to the shelf is each chosen game put on the emulator picked fo
 `stand_ins`), so the
 shelf holds one entry per game whichever emulator runs it. `emulators` says which emulators the
 TV can show; MAME 2003-Plus always, the others only once their folders are configured.
+
+A shelf is bounded in bytes as well as in games: nothing larger than the per-game limit goes
+on one, and the sets on one shelf never total more than the budget (see `sizes`). The bound is
+applied to the set that would actually be published for a game -- its stand-in, where it has
+one -- so a small MAME 2003-Plus row cannot smuggle a large FBNeo set onto the TV.
 """
 
 import sqlite3
@@ -14,10 +19,10 @@ from collections.abc import Callable, Collection
 
 from infiltrator.catalogue import utcnow
 from infiltrator.dat import DEFAULT_EMULATOR
-from infiltrator.names import set_label
+from infiltrator.names import Key, set_label
 from infiltrator.personas import Persona, eligible, is_must_have
+from infiltrator.sizes import DEFAULT_BUDGET, Budget, Spend, TooBig, human, ledger
 
-Key = tuple[str, str]  # (emulator, set_name): a set, wherever it is
 MAME_ONLY: Collection[str] = (DEFAULT_EMULATOR,)
 
 
@@ -124,10 +129,40 @@ def stand_ins(conn: sqlite3.Connection, emulators: Collection[str]) -> dict[str,
     return found
 
 
+def _placed_key(swaps: dict[str, Key], g: sqlite3.Row) -> Key:
+    """Where one chosen MAME row goes on the shelf: its game's stand-in, or itself."""
+    return swaps.get(g["family"], key(g))
+
+
 def _placed(conn: sqlite3.Connection, chosen: list[sqlite3.Row], emulators) -> list[Key]:
     """Where each chosen MAME row goes on the shelf: its game's stand-in, or itself."""
     swaps = stand_ins(conn, emulators)
-    return [swaps.get(g["family"], key(g)) for g in chosen]
+    return [_placed_key(swaps, g) for g in chosen]
+
+
+def _affordable(
+    conn: sqlite3.Connection,
+    chosen: list[sqlite3.Row],
+    room: int,
+    emulators: Collection[str],
+    budget: Budget,
+    shelved: Collection[Key] = (),
+) -> list[Key]:
+    """The best of `chosen` that the TV can hold: at most `room` of them, inside the budget.
+
+    A set that would break the budget is passed over and the next candidate tried, so one big
+    game does not keep three small ones off a shelf with room for them.
+    """
+    swaps = stand_ins(conn, emulators)
+    book = ledger(conn, budget, shelved)
+    taken: list[Key] = []
+    for g in chosen:
+        if len(taken) == room:
+            break
+        k = _placed_key(swaps, g)
+        if book.take(k):
+            taken.append(k)
+    return taken
 
 
 def _shelf_keys(conn: sqlite3.Connection, persona: str, emulators: Collection[str]) -> set[Key]:
@@ -188,18 +223,57 @@ def build_shelf(
     size: int,
     now: Callable[[], str] = utcnow,
     emulators: Collection[str] = MAME_ONLY,
+    budget: Budget = DEFAULT_BUDGET,
 ) -> list[str]:
     ranked = _ranked(conn, p)
     musts = [g for g in ranked if is_must_have(p, g["title"])]
     if len(musts) >= size:
         seen = _last_seen(conn, p.name)
-        chosen = sorted(musts, key=lambda g: (seen(g), g["set_name"]))[:size]
+        chosen = sorted(musts, key=lambda g: (seen(g), g["set_name"]))
     else:
-        others = [g for g in ranked if not is_must_have(p, g["title"])]
-        chosen = musts + others[: size - len(musts)]
-    wanted = _placed(conn, chosen, emulators)
+        chosen = musts + [g for g in ranked if not is_must_have(p, g["title"])]
+    wanted = _affordable(conn, chosen, size, emulators, budget)
     _replace_shelf(conn, p.name, wanted, now(), emulators)
     return _labels(wanted)
+
+
+def _book(
+    conn: sqlite3.Connection,
+    shelf: list[sqlite3.Row],
+    leaving: list[sqlite3.Row],
+    incoming: list[Key],
+    budget: Budget,
+) -> Spend:
+    """What the shelf costs with these games gone and these sets brought in already."""
+    gone = {key(g) for g in leaving}
+    staying = [key(g) for g in shelf if key(g) not in gone]
+    return ledger(conn, budget, [*staying, *incoming])
+
+
+def _swap_pairs(
+    conn: sqlite3.Connection,
+    shelf: list[sqlite3.Row],
+    retirable: list[sqlite3.Row],
+    candidates: list[sqlite3.Row],
+    emulators: Collection[str],
+    budget: Budget,
+) -> tuple[list[sqlite3.Row], list[Key]]:
+    """Pair each retirement with the best arrival that fits in the room it makes.
+
+    One out, one in, in order. A retirement that nothing affordable can replace is cancelled and
+    ends the rotation, so the shelf neither shrinks nor passes the budget.
+    """
+    swaps = stand_ins(conn, emulators)
+    waiting, out, incoming = list(candidates), [], []
+    for candidate_to_retire in retirable:
+        book = _book(conn, shelf, [*out, candidate_to_retire], incoming, budget)
+        arriving = next((g for g in waiting if book.take(_placed_key(swaps, g))), None)
+        if arriving is None:
+            break
+        out.append(candidate_to_retire)
+        incoming.append(_placed_key(swaps, arriving))
+        waiting.remove(arriving)
+    return out, incoming
 
 
 def rotate(
@@ -209,6 +283,7 @@ def rotate(
     count: int = 1,
     now: Callable[[], str] = utcnow,
     emulators: Collection[str] = MAME_ONLY,
+    budget: Budget = DEFAULT_BUDGET,
 ) -> tuple[list[str], list[str]]:
     """Retire the longest-shelved games and bring in the best ones not on the shelf.
 
@@ -218,18 +293,17 @@ def rotate(
     ranked = _ranked(conn, p)
     over_cap = sum(is_must_have(p, g["title"]) for g in ranked) >= size
     shelf = current_shelf(conn, p.name)
-    out = _retirable(shelf, p, over_cap)[:count]
     taken = {g["family"] for g in shelf}
-    incoming = [
+    candidates = [
         g
         for g in ranked
         if g["family"] not in taken and (not over_cap or is_must_have(p, g["title"]))
-    ][: len(out)]
-    out = out[: len(incoming)]
+    ]
+    retirable = _retirable(shelf, p, over_cap)[:count]
+    out, placed = _swap_pairs(conn, shelf, retirable, candidates, emulators, budget)
     if not out:
         return [], []
     retired = {key(g) for g in out}
-    placed = _placed(conn, incoming, emulators)
     wanted = [key(g) for g in shelf if key(g) not in retired] + placed
     _replace_shelf(conn, p.name, wanted, now(), emulators)
     return _labels([key(g) for g in out]), _labels(placed)
@@ -242,14 +316,17 @@ def _fill(
     ranked: list[sqlite3.Row],
     now: str,
     emulators: Collection[str],
+    budget: Budget,
 ) -> list[str]:
     """Put the best of ranked in the empty slots; nothing already shelved moves."""
     shelf = current_shelf(conn, p.name)
     taken = {g["family"] for g in shelf}
-    chosen = [g for g in ranked if g["family"] not in taken][: max(size - len(shelf), 0)]
-    incoming = _placed(conn, chosen, emulators)
+    chosen = [g for g in ranked if g["family"] not in taken]
+    shelved = [key(g) for g in shelf]
+    room = max(size - len(shelf), 0)
+    incoming = _affordable(conn, chosen, room, emulators, budget, shelved)
     if incoming:
-        _replace_shelf(conn, p.name, [key(g) for g in shelf] + incoming, now, emulators)
+        _replace_shelf(conn, p.name, shelved + incoming, now, emulators)
     return _labels(incoming)
 
 
@@ -259,9 +336,10 @@ def fill_shelf(
     size: int,
     now: Callable[[], str] = utcnow,
     emulators: Collection[str] = MAME_ONLY,
+    budget: Budget = DEFAULT_BUDGET,
 ) -> list[str]:
     """Put the best new games in the empty slots; nothing already shelved moves."""
-    return _fill(conn, p, size, _ranked(conn, p), now(), emulators)
+    return _fill(conn, p, size, _ranked(conn, p), now(), emulators, budget)
 
 
 def _ranked_arrivals(conn: sqlite3.Connection, p: Persona, arrived: set[str]) -> list[sqlite3.Row]:
@@ -276,9 +354,11 @@ def demo_shelf(
     arrived: set[str],
     now: Callable[[], str] = utcnow,
     emulators: Collection[str] = MAME_ONLY,
+    budget: Budget = DEFAULT_BUDGET,
 ) -> list[str]:
     """Replace the shelf with the best of these arrivals; with none eligible, change nothing."""
-    wanted = _placed(conn, _ranked_arrivals(conn, p, arrived)[:size], emulators)
+    arrivals = _ranked_arrivals(conn, p, arrived)
+    wanted = _affordable(conn, arrivals, size, emulators, budget)
     if wanted:
         _replace_shelf(conn, p.name, wanted, now(), emulators)
     return _labels(wanted)
@@ -291,9 +371,10 @@ def fill_demo_shelf(
     arrived: set[str],
     now: Callable[[], str] = utcnow,
     emulators: Collection[str] = MAME_ONLY,
+    budget: Budget = DEFAULT_BUDGET,
 ) -> list[str]:
     """Like fill_shelf, but only these arrivals may take an empty slot."""
-    return _fill(conn, p, size, _ranked_arrivals(conn, p, arrived), now(), emulators)
+    return _fill(conn, p, size, _ranked_arrivals(conn, p, arrived), now(), emulators, budget)
 
 
 def _retirable(shelf: list[sqlite3.Row], p: Persona, over_cap: bool) -> list[sqlite3.Row]:
@@ -351,6 +432,27 @@ def _leaving_for(
     return retirable[:1]
 
 
+def _check_room(
+    conn: sqlite3.Connection,
+    game_title: str,
+    target: Key,
+    staying: list[Key],
+    budget: Budget,
+) -> None:
+    """Refuse a game the TV has no room for, saying its size and the limit it breaks."""
+    book = ledger(conn, budget, staying)
+    if book.oversized(target):
+        raise TooBig(
+            f"{game_title} is {human(book.size(target))}, over the "
+            f"{human(budget.per_game)} one game may take on the TV."
+        )
+    if not book.affordable(target):
+        raise TooBig(
+            f"{game_title} is {human(book.cost(target))} and only {human(book.free())} of the "
+            f"{human(budget.shelf)} shelf budget is left."
+        )
+
+
 def add(
     conn: sqlite3.Connection,
     p: Persona,
@@ -358,17 +460,22 @@ def add(
     size: int,
     now: Callable[[], str] = utcnow,
     emulators: Collection[str] = MAME_ONLY,
+    budget: Budget = DEFAULT_BUDGET,
 ) -> tuple[list[str], list[str]]:
     """Put a game on the shelf, forgetting it was ever dropped. Returns (sets out, sets in).
 
     Its other version leaves if one is shelved, on any emulator; otherwise, on a full shelf, the
-    game `rotate` would retire first. The game goes on as its chosen emulator's set.
+    game `rotate` would retire first. The game goes on as its chosen emulator's set. A game too
+    big for the TV is refused, changing nothing, with `TooBig`.
     """
     game = _family_choice(_titled(conn, p, title), p)
     (target,) = _placed(conn, [game], emulators)
     shelf = current_shelf(conn, p.name)
     leaving = {key(g) for g in _leaving_for(conn, p, shelf, game, size)} - {target}
     already = target in {key(g) for g in shelf}
+    if not already:
+        staying = [key(g) for g in shelf if key(g) not in leaving]
+        _check_room(conn, game["title"] or title, target, staying, budget)
     with conn:
         conn.execute(
             "DELETE FROM shelf_drops WHERE persona = ? AND family = ?", (p.name, game["family"])

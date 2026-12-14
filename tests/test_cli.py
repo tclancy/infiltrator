@@ -1167,3 +1167,54 @@ def test_a_game_held_for_fbneo_only_leaves_the_shelf_when_the_tv_stops_showing_f
     monkeypatch.delenv("INFILTRATOR_FBNEO_BIOS_DIR")
     assert run("sieve").exit_code == 0
     assert run("shelf", "show", "tom").output.splitlines() == ["Delta"]
+
+
+# Issue #22: a shelf that cannot fill the TV.
+
+
+def _measure(set_name: str, megabytes: float) -> None:
+    """Say a catalogued set is this big, as a sieve would for a real set of that size."""
+    from infiltrator.catalogue import connect
+    from infiltrator.config import load_settings
+    from infiltrator.sizes import MB
+
+    conn = connect(load_settings().db_path)
+    with conn:
+        conn.execute(
+            "UPDATE games SET size_bytes = ? WHERE set_name = ?",
+            (round(megabytes * MB), set_name),
+        )
+
+
+def test_shelf_size_prints_each_game_and_the_total_against_the_budget(home):
+    stock_drop(home, "alpha", "delta")
+    run("persona", "add", "tom", input="\n\n\n\n\n\n")
+    run("shelf", "build", "tom")
+    _measure("alpha", 4.5)
+    _measure("delta", 0.25)
+    result = run("shelf", "size", "tom")
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines[0].split() == ["Alpha", "Blaster", "4.5", "MB"]
+    assert lines[1].split() == ["Delta", "256", "KB"]
+    assert lines[-1].split() == ["Total", "4.8", "MB", "of", "250", "MB"]
+
+
+def test_shelf_add_refuses_an_oversized_game_with_its_size_and_the_limit(home):
+    stock_drop(home, "alpha", "delta")
+    run("persona", "add", "tom", input="\n\n\n\n\n\n")
+    run("shelf", "build", "tom")
+    run("shelf", "drop", "tom", "Alpha Blaster")
+    _measure("alpha", 80)
+    result = run("shelf", "add", "tom", "Alpha Blaster")
+    assert result.exit_code == 1
+    refusal = "Alpha Blaster is 80 MB, over the 64 MB one game may take on the TV."
+    assert result.output.strip() == refusal
+    assert run("shelf", "show", "tom").output == "Delta\n"
+
+
+def test_shelf_build_leaves_an_oversized_game_off(home):
+    stock_drop(home, "alpha", "delta")
+    run("persona", "add", "tom", input="\n\n\n\n\n\n")
+    _measure("alpha", 80)
+    assert run("shelf", "build", "tom").output == "Delta\n"

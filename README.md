@@ -30,6 +30,8 @@ db_path = "~/infiltrator/catalogue.db"
 dat_path = "~/mame2003-plus-libretro/metadata/mame2003-plus.xml"
 metadata_dir = "~/infiltrator/metadata"
 shelf_size = 8                          # 6 to 12
+max_game_mb = 64                        # no game bigger than this goes on a shelf
+shelf_budget_mb = 250                   # nor may one shelf's games total more than this
 
 # Optional: put a shelf on a RomM server's TV list. These are MAME 2003-Plus's folders.
 shelf_dir = "/mnt/samsungusb/games/romm/library/roms/mame"  # the shelf, or the library
@@ -93,6 +95,7 @@ infiltrator sieve                 # keep the real games from the drop folder, de
 infiltrator persona add tom       # a few questions about who's playing
 infiltrator shelf build tom       # pick the shelf
 infiltrator shelf show tom
+infiltrator shelf size tom        # what the shelf costs the TV, game by game, against the budget
 infiltrator shelf rotate tom      # the sommelier: swap the longest-shelved game for a fresh one
 infiltrator shelf drop tom "Title"  # take a game off the shelf and keep it off until you add it back
 infiltrator shelf add tom "Title"   # put a game on the shelf; on a full shelf the longest-shelved makes room
@@ -153,6 +156,25 @@ on the TV its MAME 2003-Plus zip leaves `shelf_dir` as its FBNeo zip arrives in
 emulator from the folder, so nothing is set on the TV. `shelf drop` and `shelf add` by title
 work whichever emulator it is on. Switching back, or the FBNeo zip going away, puts the MAME
 2003-Plus set back the same way.
+
+**How big the shelf may get.** The TV has only a few gigabytes for everything it runs, and a
+shelf is the only thing Infiltrator puts there, so a shelf is bounded in bytes as well as in
+games. No game whose zip is bigger than `max_game_mb` (64 MB) is ever put on a shelf, and the
+games on one shelf never total more than `shelf_budget_mb` (250 MB), counting each BIOS set
+they need once. A build, fill, rotation or demo passes over a game that would break either
+limit and takes the next one, so a 60 MB game cannot keep three small ones off; `shelf add`
+refuses it outright and says by how much. `shelf size tom` shows where the shelf stands:
+
+```
+Alpha Blaster      4.5 MB
+Delta               256 KB
+biosx (BIOS)         64 KB
+Total              4.8 MB  of 250 MB
+```
+
+The sizes are the zips in the library as the last sieve or `rescan` measured them; nothing is
+kept by hand. A set catalogued before Infiltrator recorded sizes counts as nothing until the
+next sieve.
 
 **Demo new arrivals.** `play tom --new` swaps tom's shelf for the games that arrived in
 the library in the last 24 hours (a rolling window, so midnight doesn't reset it; `--days 3`
