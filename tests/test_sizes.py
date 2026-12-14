@@ -205,7 +205,8 @@ def test_add_of_a_game_already_on_the_shelf_is_never_refused(conn):
 
 
 def test_human_sizes_read_the_way_a_person_says_them():
-    assert human(0) == "0 KB"
+    assert human(0) == "0 B"
+    assert human(580) == "580 B"
     assert human(16 * 1024) == "16 KB"
     assert human(round(5.7 * MB)) == "5.7 MB"
     assert human(250 * MB) == "250 MB"

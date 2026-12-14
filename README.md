@@ -166,10 +166,11 @@ limit and takes the next one, so a 60 MB game cannot keep three small ones off; 
 refuses it outright and says by how much. `shelf size tom` shows where the shelf stands:
 
 ```
-Alpha Blaster      4.5 MB
-Delta               256 KB
-biosx (BIOS)         64 KB
-Total              4.8 MB  of 250 MB
+Alpha Blaster    5.7 MB
+Beta Force       264 KB
+Delta             16 KB
+biosx (BIOS)     9.1 MB
+Total           15.1 MB  of 250 MB
 ```
 
 The sizes are the zips in the library as the last sieve or `rescan` measured them; nothing is

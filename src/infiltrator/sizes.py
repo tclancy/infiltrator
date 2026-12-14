@@ -34,7 +34,9 @@ DEFAULT_BUDGET = Budget()
 
 
 def human(size: int) -> str:
-    """A size as a person reads it: `250 MB`, `5.7 MB`, `16 KB`."""
+    """A size as a person reads it: `250 MB`, `5.7 MB`, `16 KB`, `580 B`."""
+    if size < 1024:
+        return f"{size} B"
     if size < MB:
         return f"{round(size / 1024):g} KB"
     return f"{round(size / MB, 1):g} MB"
