@@ -6,6 +6,8 @@ from infiltrator.dat import DEFAULT_EMULATOR
 
 TRAILING_PARENS = re.compile(r"(\s*\([^()]*\))+\s*$")
 
+Key = tuple[str, str]  # (emulator, set_name): a set, wherever it is
+
 
 def title(description: str) -> str:
     return TRAILING_PARENS.sub("", description).strip() or description.strip()

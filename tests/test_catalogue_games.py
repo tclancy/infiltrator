@@ -280,3 +280,16 @@ def test_a_shelf_never_takes_an_fbneo_set_yet(both):
     assert [(g["emulator"], g["set_name"]) for g in current_shelf(conn, "tom")] == [
         (DEFAULT_EMULATOR, "delta")
     ]
+
+
+def test_sync_records_the_size_of_the_zip_and_the_bios_it_needs(lib):
+    """What a shelf of this set would cost the TV, from the library and the DAT (issue #22)."""
+    library, dat, conn = lib
+    make_zip(library / "biosx.zip", chips_for("biosx"))
+    make_zip(library / "beta.zip", chips_for("beta"))
+    make_zip(library / "alpha.zip", chips_for("alpha"))
+    sync(conn, library, dat, {})
+    assert row(conn, "beta")["size_bytes"] == (library / "beta.zip").stat().st_size
+    assert row(conn, "beta")["bios_set"] == "biosx"
+    assert row(conn, "alpha")["bios_set"] is None
+    assert row(conn, "biosx")["size_bytes"] == (library / "biosx.zip").stat().st_size

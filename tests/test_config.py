@@ -260,3 +260,33 @@ def test_the_shelf_collection_can_be_overridden_by_the_environment(tmp_path):
 def test_a_shelf_collection_without_romm_is_refused(tmp_path, body, env):
     with pytest.raises(ValueError, match="romm_collection needs romm_url and a RomM token"):
         load_settings(env=env, config_file=_toml(tmp_path, body))
+
+
+BASE = (
+    'drop_dir = "/d"\nlibrary_dir = "/l"\ndb_path = "/c.db"\n'
+    'dat_path = "/x.xml"\nmetadata_dir = "/m"\n'
+)
+
+
+def test_the_size_limits_default_to_64_and_250_megabytes(tmp_path):
+    s = load_settings(env={}, config_file=_toml(tmp_path, BASE))
+    assert (s.max_game_mb, s.shelf_budget_mb) == (64, 250)
+    assert (s.budget.per_game, s.budget.shelf) == (64 * 1024**2, 250 * 1024**2)
+
+
+def test_the_size_limits_come_from_the_toml_and_the_environment(tmp_path):
+    cfg = _toml(tmp_path, BASE + "max_game_mb = 32\nshelf_budget_mb = 100\n")
+    s = load_settings(env={"INFILTRATOR_SHELF_BUDGET_MB": "150"}, config_file=cfg)
+    assert (s.max_game_mb, s.shelf_budget_mb) == (32, 150)
+
+
+@pytest.mark.parametrize("body", ["max_game_mb = 0", "shelf_budget_mb = 1001"])
+def test_a_size_limit_outside_1_to_1000_megabytes_raises(tmp_path, body):
+    with pytest.raises(ValueError, match="MB"):
+        load_settings(env={}, config_file=_toml(tmp_path, BASE + body + "\n"))
+
+
+def test_no_game_may_be_larger_than_the_whole_shelf(tmp_path):
+    cfg = _toml(tmp_path, BASE + "max_game_mb = 200\nshelf_budget_mb = 100\n")
+    with pytest.raises(ValueError, match="shelf_budget_mb"):
+        load_settings(env={}, config_file=cfg)

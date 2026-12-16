@@ -6,6 +6,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from infiltrator.sizes import BUDGET_MAX_MB, MB, PER_GAME_MB, SHELF_MB, Budget
+
 DEFAULT_CONFIG = Path("~/.config/infiltrator/config.toml").expanduser()
 PATH_KEYS = ("drop_dir", "library_dir", "db_path", "dat_path", "metadata_dir")
 OPTIONAL_PATH_KEYS = (
@@ -19,6 +21,7 @@ OPTIONAL_PATH_KEYS = (
 FOLDER_PAIRS = (("shelf_dir", "bios_dir"), ("fbneo_shelf_dir", "fbneo_bios_dir"))
 TOKEN_ENV = "INFILTRATOR_ROMM_TOKEN"  # a secret: the environment or romm_token_file, never the TOML
 SHELF_MIN, SHELF_MAX = 6, 12  # 10 until 2026-11-25: Tom wanted all 12 of his games on at once
+LIMIT_KEYS = ("max_game_mb", "shelf_budget_mb")  # how much of the TV a shelf may take
 
 
 @dataclass(frozen=True)
@@ -29,6 +32,9 @@ class Settings:
     dat_path: Path  # MAME 2003-Plus's set list
     metadata_dir: Path
     shelf_size: int = 8
+    # The TV has a few gigabytes for everything, so a shelf is bounded in bytes too (see `sizes`).
+    max_game_mb: int = PER_GAME_MB  # no game larger than this goes on a shelf
+    shelf_budget_mb: int = SHELF_MB  # nor may one shelf's sets total more than this
     shelf_dir: Path | None = None  # RomM's roms/mame: MAME 2003-Plus's shelf games, nothing else
     bios_dir: Path | None = None  # RomM's bios/mame
     romm_url: str | None = None
@@ -41,6 +47,10 @@ class Settings:
     # and the shelf is this collection; unset, the folders hold the shelf and nothing else.
     romm_collection: str | None = None
 
+    @property
+    def budget(self) -> Budget:
+        return Budget(per_game=self.max_game_mb * MB, shelf=self.shelf_budget_mb * MB)
+
 
 def _read_toml(config_file: Path | None) -> dict:
     path = config_file or DEFAULT_CONFIG
@@ -52,7 +62,15 @@ def _read_toml(config_file: Path | None) -> dict:
 
 def _merge_env(raw: dict, env: Mapping[str, str]) -> dict:
     merged = dict(raw)
-    for key in (*PATH_KEYS, *OPTIONAL_PATH_KEYS, "shelf_size", "romm_url", "romm_collection"):
+    keys = (
+        *PATH_KEYS,
+        *OPTIONAL_PATH_KEYS,
+        *LIMIT_KEYS,
+        "shelf_size",
+        "romm_url",
+        "romm_collection",
+    )
+    for key in keys:
         value = env.get(f"INFILTRATOR_{key.upper()}")
         if value is not None:
             merged[key] = value
@@ -64,6 +82,24 @@ def _shelf_size(value) -> int:
     if not SHELF_MIN <= size <= SHELF_MAX:
         raise ValueError(f"shelf_size must be {SHELF_MIN}-{SHELF_MAX}, got {size}")
     return size
+
+
+def _megabytes(key: str, value) -> int:
+    size = int(value)
+    if not 1 <= size <= BUDGET_MAX_MB:
+        raise ValueError(f"{key} must be 1-{BUDGET_MAX_MB} MB, got {size}")
+    return size
+
+
+def _limits(merged: dict) -> dict[str, int]:
+    """The two size limits, each in megabytes; no game may be larger than the whole shelf."""
+    limits = {
+        k: _megabytes(k, merged.get(k, d))
+        for k, d in zip(LIMIT_KEYS, (PER_GAME_MB, SHELF_MB), strict=True)
+    }
+    if limits["max_game_mb"] > limits["shelf_budget_mb"]:
+        raise ValueError("max_game_mb cannot be more than shelf_budget_mb")
+    return limits
 
 
 def _check_pairs(optional: dict[str, Path]) -> None:
@@ -131,6 +167,7 @@ def load_settings(env: Mapping[str, str] = os.environ, config_file: Path | None 
         **paths,
         **optional,
         shelf_size=_shelf_size(merged.get("shelf_size", 8)),
+        **_limits(merged),
         romm_url=romm_url,
         romm_token=token,
         romm_collection=_romm_collection(merged, romm_url, token),
