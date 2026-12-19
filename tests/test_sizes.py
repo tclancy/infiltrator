@@ -3,7 +3,7 @@
 import pytest
 from test_personas import add_game
 from test_shelf import P, clock
-from test_shelf_emulators import BOTH
+from test_shelf_emulators import BOTH, MAME, on_shelf
 
 from infiltrator.catalogue import connect
 from infiltrator.catalogue.emulators import choose_emulator
@@ -16,6 +16,7 @@ from infiltrator.shelf import (
     fill_demo_shelf,
     fill_shelf,
     rotate,
+    settle_emulators,
 )
 from infiltrator.sizes import MB, Budget, TooBig, human, ledger, shelf_ledger
 
@@ -210,3 +211,57 @@ def test_human_sizes_read_the_way_a_person_says_them():
     assert human(16 * 1024) == "16 KB"
     assert human(round(5.7 * MB)) == "5.7 MB"
     assert human(250 * MB) == "250 MB"
+
+
+# Settling: a game already on the shelf following its emulator choice
+
+
+def test_a_settle_onto_an_oversized_set_leaves_the_game_on_mame(conn):
+    """A stand-in bigger than one game may take does not get the shelf place."""
+    who = P(conn, "tom")
+    game(conn, "hbarrel", 2, title="Heavy Barrel", quality_tier=9)
+    build_shelf(conn, who, 6, now=clock(), emulators=BOTH, budget=BUDGET)
+    game(conn, "hbarrelua", 80, emulator=FBNEO, family="hbarrel", title="Heavy Barrel")
+    choose_emulator(conn, "hbarrel", FBNEO)
+    assert settle_emulators(conn, who, BOTH, now=clock(), budget=BUDGET) == []
+    assert on_shelf(conn) == [(MAME, "hbarrel")]
+
+
+def test_a_settle_that_would_pass_the_budget_leaves_the_game_where_it_is(conn):
+    budget = Budget(per_game=64 * MB, shelf=100 * MB)
+    who = P(conn, "tom")
+    game(conn, "filler", 60, quality_tier=9)
+    game(conn, "hbarrel", 2, title="Heavy Barrel", quality_tier=8)
+    build_shelf(conn, who, 6, now=clock(), emulators=BOTH, budget=budget)
+    game(conn, "hbarrelua", 50, emulator=FBNEO, family="hbarrel", title="Heavy Barrel")
+    choose_emulator(conn, "hbarrel", FBNEO)
+    assert settle_emulators(conn, who, BOTH, now=clock(), budget=budget) == []
+    assert on_shelf(conn) == [(MAME, "filler"), (MAME, "hbarrel")]
+    assert shelf_ledger(conn, "tom", budget).total == 62 * MB
+
+
+def test_a_settle_the_budget_can_afford_still_happens(conn):
+    budget = Budget(per_game=64 * MB, shelf=100 * MB)
+    who = P(conn, "tom")
+    game(conn, "filler", 60, quality_tier=9)
+    game(conn, "hbarrel", 2, title="Heavy Barrel", quality_tier=8)
+    build_shelf(conn, who, 6, now=clock(), emulators=BOTH, budget=budget)
+    game(conn, "hbarrelua", 30, emulator=FBNEO, family="hbarrel", title="Heavy Barrel")
+    choose_emulator(conn, "hbarrel", FBNEO)
+    assert settle_emulators(conn, who, BOTH, now=clock(), budget=budget) == [
+        ("hbarrel", "fbneo/hbarrelua")
+    ]
+    assert on_shelf(conn) == [(FBNEO, "hbarrelua"), (MAME, "filler")]
+    assert shelf_ledger(conn, "tom", budget).total == 90 * MB
+
+
+def test_a_set_the_tv_can_no_longer_show_goes_rather_than_land_oversized(conn):
+    """Its MAME version is over the per-game limit, so the slot is freed for an affordable game."""
+    who = P(conn, "tom")
+    game(conn, "hbarrel", 80, title="Heavy Barrel", quality_tier=9)
+    game(conn, "hbarrelua", 2, emulator=FBNEO, family="hbarrel", title="Heavy Barrel")
+    choose_emulator(conn, "hbarrel", FBNEO)
+    build_shelf(conn, who, 6, now=clock(), emulators=BOTH, budget=BUDGET)
+    assert on_shelf(conn) == [(FBNEO, "hbarrelua")]
+    settle_emulators(conn, who, now=clock(), budget=BUDGET)  # the TV cannot show FBNeo now
+    assert on_shelf(conn) == []
