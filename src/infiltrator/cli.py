@@ -135,7 +135,7 @@ def _top_up(settings: Settings, conn: sqlite3.Connection, who: Persona) -> None:
     During a demo, only games new since it began may fill a slot.
     """
     shown = shown_emulators(settings)
-    settle_emulators(conn, who, shown)
+    settle_emulators(conn, who, shown, budget=settings.budget)
     since = demo_since(conn)
     if since is None:
         fill_shelf(conn, who, settings.shelf_size, emulators=shown, budget=settings.budget)
@@ -310,7 +310,7 @@ def play(persona: str, new: New = False, days: Days = None, verbose: Verbose = F
         preflight(settings)
         set_tv_persona(conn, persona)
         shown = shown_emulators(settings)
-        settle_emulators(conn, who, shown)
+        settle_emulators(conn, who, shown, budget=settings.budget)
         fill_shelf(conn, who, settings.shelf_size, emulators=shown, budget=settings.budget)
         publish_tv(settings, dats, conn)
     _tell_romm_or_shrug(settings, conn, verbose)
@@ -338,7 +338,8 @@ def _play_new(persona: str, days: int, verbose: bool) -> None:
         ):
             typer.echo(f"Nothing new for {persona} in {_window_words(days)}.")
             return
-        settle_emulators(conn, who, shown)  # a set of an emulator the TV can't show goes too
+        # a set of an emulator the TV can't show goes too
+        settle_emulators(conn, who, shown, budget=settings.budget)
         set_tv_persona(conn, persona)
         start_demo(conn, since)
         publish_tv(settings, dats, conn)
@@ -362,7 +363,7 @@ def _changing_shelf(
         if on_tv:
             preflight(settings)
         shown = shown_emulators(settings)
-        settle_emulators(conn, who, shown)
+        settle_emulators(conn, who, shown, budget=settings.budget)
         yield shown
         if on_tv:
             end_demo(conn)

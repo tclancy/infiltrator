@@ -10,7 +10,9 @@ TV can show; MAME 2003-Plus always, the others only once their folders are confi
 A shelf is bounded in bytes as well as in games: nothing larger than the per-game limit goes
 on one, and the sets on one shelf never total more than the budget (see `sizes`). The bound is
 applied to the set that would actually be published for a game -- its stand-in, where it has
-one -- so a small MAME 2003-Plus row cannot smuggle a large FBNeo set onto the TV.
+one -- so a small MAME 2003-Plus row cannot smuggle a large FBNeo set onto the TV. Settling
+(see `settle_emulators`) is bounded the same way, so a stand-in that appears after a game is
+shelved cannot grow the shelf past the budget either.
 """
 
 import sqlite3
@@ -525,11 +527,49 @@ def _move(
         _log_move(conn, persona, *new, "on", now)
 
 
+def _may_stay(row: sqlite3.Row, emulators: Collection[str]) -> bool:
+    """Whether leaving this row alone is still a state the TV can show."""
+    return bool(row["present"]) and row["emulator"] in emulators
+
+
+def _placed_or_left(
+    book: Spend, row: sqlite3.Row, new: Key | None, emulators: Collection[str]
+) -> Key | None:
+    """Where one settling row goes once its set must be paid for.
+
+    A switch the budget cannot afford is abandoned, leaving the game on the set it already has.
+    Where staying is not a state the TV can show, the row goes instead, and the next fill puts
+    an affordable game in the slot.
+    """
+    if new is None or new == key(row) or book.take(new):
+        return new
+    if _may_stay(row, emulators):
+        book.pay(key(row))  # the switch is off, and what is up there is up there
+        return key(row)
+    return None
+
+
+def _costed(
+    conn: sqlite3.Connection,
+    wanted: list[tuple[sqlite3.Row, Key | None]],
+    emulators: Collection[str],
+    budget: Budget,
+) -> list[tuple[sqlite3.Row, Key | None]]:
+    """The same settling, with the budget counted: where each row goes once it is paid for.
+
+    A row that is not changing set is paid for first, so an unaffordable switch cannot push a
+    settled game off its own slot.
+    """
+    book = ledger(conn, budget, [new for row, new in wanted if new == key(row)])
+    return [(row, _placed_or_left(book, row, new, emulators)) for row, new in wanted]
+
+
 def settle_emulators(
     conn: sqlite3.Connection,
     p: Persona,
     emulators: Collection[str] = MAME_ONLY,
     now: Callable[[], str] = utcnow,
+    budget: Budget = DEFAULT_BUDGET,
 ) -> list[tuple[str, str]]:
     """Put each shelved game on the emulator chosen for it now; returns (from, to) labels.
 
@@ -537,6 +577,9 @@ def settle_emulators(
     that set goes back to MAME 2003-Plus when the choice is removed, the set leaves the library
     or the TV can no longer show it. A game keeps when it was placed, so a switch does not send
     it to the back of the rotation queue.
+
+    The budget is counted here too: a switch onto a set the shelf cannot afford does not happen,
+    so a shelf cannot grow past its bounds between one choosing and the next (see `_costed`).
     """
     swaps = stand_ins(conn, emulators)
     cache: dict[str, dict[str, Key]] = {}
@@ -545,10 +588,10 @@ def settle_emulators(
         return cache.setdefault("versions", _mame_versions(conn, p))
 
     rows = _raw_shelf(conn, p.name)
+    wanted = [(row, _settled(row, swaps, mame)) for row in rows]
     shelved, moves, at = {key(r) for r in rows}, [], now()
     with conn:
-        for row in rows:
-            new = _settled(row, swaps, mame)
+        for row, new in _costed(conn, wanted, emulators, budget):
             if new == key(row):
                 continue
             target = None if new in shelved else new

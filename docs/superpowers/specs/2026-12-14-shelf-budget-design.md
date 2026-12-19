@@ -55,5 +55,21 @@ So: a known, small ceiling, enforced where games are chosen, from sizes nobody k
   issue 25.
 - Capping what the library holds. The library is on the homelab disk; only the shelf reaches the
   TV, and `rebuild` is left alone.
-- Any cap on `settle_emulators`: a game already shelved that switches to a larger set keeps its
-  place. It is bounded by the per-game limit the next time it is chosen.
+
+## Settled in issue #24
+
+`settle_emulators` was the one way onto a shelf left uncapped: a game already shelved that
+switches to a larger set kept its place, so a stand-in catalogued after the game was shelved
+could grow the shelf past both bounds. It is now costed the same way the rest are:
+
+| # | Requirement | Check |
+|---|-------------|-------|
+| 8 | A switch onto a set the shelf cannot afford does not happen. | Test: a stand-in over the per-game limit, and one the budget has no room for, each leave the game on the set it has. |
+
+- **Rows that are not changing set are paid for first**, so an unaffordable switch cannot push
+  a settled game off its own slot.
+- **Abandoning the switch, not the game.** The game stays on the set it already has, which the
+  TV can still show, rather than being dropped on a config change.
+- **Unless staying is not a state the TV can show** -- the set has left the library, or its
+  emulator is no longer configured. Then the row goes, as a stale row always did, and the next
+  fill puts an affordable game in the slot. Nothing over the limits reaches the TV either way.
