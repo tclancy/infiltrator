@@ -13,14 +13,14 @@ uv run ruff format --check .
 
 ## Where things are
 
-- `src/infiltrator/sieve.py` decides what to keep, `safety.py` guards deletions, `shelf.py` picks shelves, `tv.py`, `publish.py` and `romm.py` feed a RomM server.
+- `src/infiltrator/sieve.py` decides what to keep, `safety.py` guards deletions, `shelf.py` picks shelves, `publish.py` keeps the shelf folders a RomM server reads, and `tv.py` and `romm.py` keep its lists.
 - `src/infiltrator/catalogue/` is the database, with numbered SQL files in `migrations/`.
 - `docs/superpowers/` holds the specs and plans.
 
 ## Rules
 
 - Work on a branch and open a pull request. Do not push to `main`.
-- **This program deletes files.** The drop folder is the only place anything may be deleted. Keep every deletion behind the guards in `safety.py`, with a test.
+- **This program deletes files.** The drop folder is the only place a user's file may be deleted, behind the guards in `safety.py`. Elsewhere it removes only what it made itself, such as the shelf links in `publish.py`. Give every deletion a test.
 - It never downloads, links to or ships ROMs. Do not add ROMs to tests or fixtures.
 - The RomM token is a secret. It comes from `romm_token_file` or `INFILTRATOR_ROMM_TOKEN`, never from the config file.
 - Add a new migration rather than editing one that has shipped.
