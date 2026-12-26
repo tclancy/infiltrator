@@ -144,6 +144,11 @@ def romm_client(settings: Settings) -> RommClient | None:
     return RommClient(settings.romm_url, settings.romm_token)
 
 
+def romm_configured(settings: Settings) -> bool:
+    """Whether RomM is configured to receive updates."""
+    return romm_client(settings) is not None
+
+
 def romm_platforms(settings: Settings) -> list[str]:
     """One RomM platform per emulator with folders: named after its games folder (`mame`)."""
     return [shelf.name for shelf, _bios in publish_folders(settings).values()]

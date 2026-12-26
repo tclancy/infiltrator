@@ -93,28 +93,37 @@ stops and changes nothing (`--verbose` names it): keep the right file, delete th
 ## Use
 
 ```sh
+infiltrator status                # TV persona, demo mode, RomM sync, library counts, shelf budgets
 infiltrator sieve                 # keep the real games from the drop folder, delete the rest
 infiltrator persona add tom       # a few questions about who's playing
+infiltrator persona list
+infiltrator persona show tom      # show a persona's saved answers
+infiltrator persona edit tom      # update answers interactively, or with flags (--language, --players, ...)
+infiltrator persona rm kids       # remove a persona (not the one currently on the TV)
 infiltrator shelf build tom       # pick the shelf
 infiltrator shelf show tom
 infiltrator shelf size tom        # what the shelf costs the TV, game by game, against the budget
 infiltrator shelf rotate tom      # the sommelier: swap the longest-shelved game for a fresh one
 infiltrator shelf drop tom "Title"  # take a game off the shelf and keep it off until you add it back
+infiltrator shelf drops tom       # list the games taken off this persona's shelf
 infiltrator shelf add tom "Title"   # put a game on the shelf; on a full shelf the longest-shelved makes room
 infiltrator play tom              # put tom's shelf on the TV (swap to `play party` for a party)
 infiltrator play tom --new        # demo the last 24 hours' arrivals on the TV; `play tom` puts the usual shelf back
 infiltrator play tom --new --days 3   # ...or the last 3 days'
 infiltrator issue log "Heavy Barrel" --device sabrina --note "froze on stage 2"
+infiltrator issue list
 infiltrator tune set "Heavy Barrel" --device sabrina --settings 'L1/R1 rotate (keyboard device)'
                                   # a tuned game counts as gamepad-playable
 infiltrator tune set "Heavy Barrel" --device sabrina --settings 'right stick aims' --emulator fbneo
                                   # ...and from now on it runs on FBNeo; `--emulator mame2003-plus` undoes it
 infiltrator tune set "Puzzle Bobble 2" --device sabrina --settings 'FBNeo revision' --emulator fbneo
                                   # a game whose zip suits FBNeo only (the sieve holds it): this builds and shows it
+infiltrator tune list             # list tuned games and games switched to another emulator
+infiltrator tune rm "Heavy Barrel"  # remove control tuning and emulator override (or pass --device)
 infiltrator rescan                # rebuild the game list from the library
 ```
 
-Add `--verbose` to `sieve`, `play` or `issue list` to see the nerd stuff.
+Add `--verbose` to `sieve`, `play`, `shelf drops`, `issue list`, `tune list` or `tune rm` to see the nerd stuff.
 
 **The TV.** With `shelf_dir` and `bios_dir` set, the persona you `play` is on the TV:
 its shelf is hardlinked into `shelf_dir` (and the BIOS sets it needs into `bios_dir`), and

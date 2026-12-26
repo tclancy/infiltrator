@@ -6,11 +6,16 @@ from dataclasses import asdict, dataclass, field
 from typing import Literal
 
 from infiltrator.catalogue.tuning import tuned_sets
+from infiltrator.catalogue.tv import tv_persona
 from infiltrator.dat import DEFAULT_EMULATOR
 
 GAMEPAD = frozenset({"joy4way", "joy8way", "doublejoy4way", "doublejoy8way", "stick"})
 SPINNERS = frozenset({"dial", "trackball", "paddle"})
 LIGHT_GUN = frozenset({"lightgun"})
+
+
+class PersonaOnTv(Exception):
+    """Cannot remove the persona whose shelf is currently on the TV."""
 
 
 @dataclass(frozen=True)
@@ -56,6 +61,21 @@ def load_persona(conn: sqlite3.Connection, name: str) -> Persona:
 
 def list_personas(conn: sqlite3.Connection) -> list[str]:
     return [r["name"] for r in conn.execute("SELECT name FROM personas ORDER BY name")]
+
+
+def delete_persona(conn: sqlite3.Connection, name: str) -> None:
+    """Remove a persona and its shelf, drops, history and must-haves.
+
+    Refuses with `PersonaOnTv` when the persona is currently on the TV.
+    """
+    if tv_persona(conn) == name:
+        raise PersonaOnTv(name)
+    with conn:
+        cur = conn.execute("DELETE FROM personas WHERE name = ?", (name,))
+        if cur.rowcount == 0:
+            raise KeyError(name)
+        conn.execute("DELETE FROM shelf_drops WHERE persona = ?", (name,))
+        conn.execute("DELETE FROM shelf_history WHERE persona = ?", (name,))
 
 
 def is_must_have(p: Persona, title: str | None) -> bool:

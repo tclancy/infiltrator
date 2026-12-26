@@ -23,3 +23,16 @@ def families_on(conn: sqlite3.Connection, emulator: str) -> set[str]:
     """The games someone chose to run on this emulator."""
     rows = conn.execute("SELECT family FROM game_emulators WHERE emulator = ?", (emulator,))
     return {r["family"] for r in rows}
+
+
+def emulator_choices(conn: sqlite3.Connection) -> dict[str, str]:
+    """Family → chosen emulator, for every game switched off MAME 2003-Plus."""
+    rows = conn.execute("SELECT family, emulator FROM game_emulators ORDER BY family")
+    return {r["family"]: r["emulator"] for r in rows}
+
+
+def remove_emulator_choice(conn: sqlite3.Connection, family: str) -> bool:
+    """Forget this game's emulator choice; returns True when there was one."""
+    with conn:
+        cur = conn.execute("DELETE FROM game_emulators WHERE family = ?", (family,))
+    return cur.rowcount > 0

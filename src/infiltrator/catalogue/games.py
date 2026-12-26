@@ -207,3 +207,28 @@ def library_sets(conn: sqlite3.Connection, emulator: str) -> tuple[list[sqlite3.
     ).fetchall()
     games = [r for r in rows if not r["is_bios"]]
     return games, [r["set_name"] for r in rows if r["is_bios"]]
+
+
+def library_counts(conn: sqlite3.Connection) -> dict[str, tuple[int, int]]:
+    """Per-emulator counts of (games, BIOS sets) in the catalogue, MAME 2003-Plus first."""
+    rows = conn.execute(
+        "SELECT emulator, "
+        "SUM(CASE WHEN is_bios = 0 THEN 1 ELSE 0 END) AS games, "
+        "SUM(CASE WHEN is_bios = 1 THEN 1 ELSE 0 END) AS bios "
+        "FROM games GROUP BY emulator"
+    ).fetchall()
+    ordered = sorted(rows, key=lambda r: (r["emulator"] != DEFAULT_EMULATOR, r["emulator"]))
+    return {r["emulator"]: (r["games"], r["bios"]) for r in ordered}
+
+
+def family_titles(conn: sqlite3.Connection) -> dict[str, str]:
+    """Family → title, preferring MAME 2003-Plus, then the family parent, then lowest set."""
+    rows = conn.execute(
+        "SELECT family, title FROM games WHERE is_bios = 0 AND title IS NOT NULL "
+        "ORDER BY emulator != ?, set_name != family, parent IS NOT NULL, set_name",
+        (DEFAULT_EMULATOR,),
+    )
+    titles: dict[str, str] = {}
+    for row in rows:
+        titles.setdefault(row["family"], row["title"])
+    return titles

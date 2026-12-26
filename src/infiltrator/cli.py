@@ -3,18 +3,31 @@
 import sqlite3
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from typing import Annotated
+from datetime import UTC, datetime
+from typing import Annotated, Literal
 
 import click
 import typer
 
 from infiltrator.catalogue import connect
 from infiltrator.catalogue.arrivals import arrived_keys_since, window_start
-from infiltrator.catalogue.emulators import choose_emulator, families_on
-from infiltrator.catalogue.games import sync_games
+from infiltrator.catalogue.emulators import (
+    choose_emulator,
+    emulator_choices,
+    families_on,
+    remove_emulator_choice,
+)
+from infiltrator.catalogue.games import family_titles, library_counts, sync_games
 from infiltrator.catalogue.issues import list_issues, log_issue
-from infiltrator.catalogue.tuning import set_tuning
-from infiltrator.catalogue.tv import demo_since, end_demo, set_tv_persona, start_demo, tv_persona
+from infiltrator.catalogue.tuning import delete_tuning, list_tuning, set_tuning
+from infiltrator.catalogue.tv import (
+    demo_since,
+    end_demo,
+    romm_pending,
+    set_tv_persona,
+    start_demo,
+    tv_persona,
+)
 from infiltrator.config import Settings, load_settings
 from infiltrator.dat import DEFAULT_EMULATOR, FBNEO, IS_BIOS, Dat
 from infiltrator.dats import Wanted, load_dats, wanted_for
@@ -27,6 +40,8 @@ from infiltrator.personas import (
     LIGHT_GUN,
     SPINNERS,
     Persona,
+    PersonaOnTv,
+    delete_persona,
     list_personas,
     load_persona,
     save_persona,
@@ -39,6 +54,7 @@ from infiltrator.shelf import (
     current_shelf,
     demo_shelf,
     drop,
+    dropped_games,
     fill_demo_shelf,
     fill_shelf,
     rotate,
@@ -47,7 +63,13 @@ from infiltrator.shelf import (
 from infiltrator.sieve import SieveReport, rebuild_library, run_sieve
 from infiltrator.sizes import Spend, TooBig, bios_paid_for, human, shelf_ledger
 from infiltrator.standins import families_titled, standins
-from infiltrator.tv import preflight, publish_tv, shown_emulators, tell_romm
+from infiltrator.tv import (
+    preflight,
+    publish_tv,
+    romm_configured,
+    shown_emulators,
+    tell_romm,
+)
 
 app = typer.Typer(help="Slip into the stack, make it work, sneak back out.", no_args_is_help=True)
 persona_app = typer.Typer(help="Who's playing.", no_args_is_help=True)
@@ -63,6 +85,11 @@ TRY_AGAIN = "Try again later!"
 BUSY_EXIT = 75  # EX_TEMPFAIL: still copying in; the service treats it as success
 SETTLE_SECONDS = 5.0  # how long the drop folder must sit still before the sieve trusts it
 INPUT_CHOICES = {1: GAMEPAD, 2: GAMEPAD | SPINNERS, 3: GAMEPAD | SPINNERS | LIGHT_GUN}
+CONTROLS_BY_NAME = {
+    "gamepad": GAMEPAD,
+    "spinners": GAMEPAD | SPINNERS,
+    "lightgun": GAMEPAD | SPINNERS | LIGHT_GUN,
+}
 
 Verbose = Annotated[bool, typer.Option("--verbose", "-v", help="Show the nerd stuff.")]
 New = Annotated[
@@ -248,34 +275,144 @@ def rescan() -> None:
     typer.echo(f"{count} games in the library.")
 
 
-@persona_app.command("add")
-def persona_add(name: str) -> None:
-    """Answer a few questions about who's playing."""
-    language = typer.prompt("Language (or 'any')", default="English")
-    kids = typer.confirm("Is anyone playing under 18?", default=False)
+def _format_utc(ts: str) -> str:
+    try:
+        return datetime.fromisoformat(ts).astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    except ValueError:
+        return ts
+
+
+def _romm_status(settings: Settings, pending: bool) -> str:
+    coll = f" (collection: {settings.romm_collection})" if settings.romm_collection else ""
+    if not romm_configured(settings):
+        return "not configured (pending)" if pending else "not configured"
+    return f"pending{coll}" if pending else f"synced{coll}"
+
+
+def _echo_library_counts(conn: sqlite3.Connection) -> None:
+    counts = library_counts(conn)
+    if not counts:
+        typer.echo("Library: empty")
+        return
+    typer.echo("Library:")
+    width = max(len(e) for e in counts)
+    for emulator, (games, bios) in counts.items():
+        noun = "game" if games == 1 else "games"
+        suffix = f" ({bios} BIOS)" if bios else ""
+        typer.echo(f"  {emulator.ljust(width)}  {games} {noun}{suffix}")
+
+
+def _echo_shelf_budgets(settings: Settings, conn: sqlite3.Connection, on_tv: str | None) -> None:
+    personas = list_personas(conn)
+    if not personas:
+        typer.echo("Shelves: none")
+        return
+    ordered = sorted(personas, key=lambda n: (n != on_tv, n))
+    labels = [f"{name} (on TV)" if name == on_tv else name for name in ordered]
+    width = max(len(label) for label in labels)
+    budget = human(settings.budget.shelf)
+    typer.echo("Shelves:")
+    for name, label in zip(ordered, labels, strict=True):
+        rows = current_shelf(conn, name)
+        book = shelf_ledger(conn, name, settings.budget)
+        slots = f"{len(rows)}/{settings.shelf_size} games"
+        typer.echo(f"  {label.ljust(width)}  {slots}  {human(book.total)} of {budget}")
+
+
+@app.command()
+def status() -> None:
+    """Show who's on the TV, demo mode, RomM sync, library counts, and shelf budgets."""
+    settings = _settings()
+    conn = _db(settings)
+    on_tv = tv_persona(conn)
+    since = demo_since(conn)
+    typer.echo(f"TV: {on_tv or 'none'}")
+    typer.echo(f"Demo: {'active since ' + _format_utc(since) if since else 'off'}")
+    typer.echo(f"RomM: {_romm_status(settings, romm_pending(conn))}")
+    _echo_library_counts(conn)
+    _echo_shelf_budgets(settings, conn, on_tv)
+
+
+def _parse_language(value: str) -> str | None:
+    cleaned = value.strip()
+    return None if not cleaned or cleaned.lower() == "any" else cleaned
+
+
+def _parse_must_haves(value: str) -> tuple[str, ...]:
+    return tuple(t.strip() for t in value.split(",") if t.strip())
+
+
+def _input_choice_for(controls: frozenset[str]) -> int:
+    if controls >= LIGHT_GUN:
+        return 3
+    if controls >= SPINNERS:
+        return 2
+    return 1
+
+
+def _format_controls(controls: frozenset[str]) -> str:
+    if controls == INPUT_CHOICES[1]:
+        return "gamepad"
+    if controls == INPUT_CHOICES[2]:
+        return "gamepad, spinners"
+    if controls == INPUT_CHOICES[3]:
+        return "gamepad, spinners, light gun"
+    return ", ".join(sorted(controls)) or "none"
+
+
+def _prompt_persona(name: str, current: Persona | None = None) -> Persona:
+    default_lang = "English" if current is None else (current.language or "any")
+    default_kids = False if current is None else (not current.mature_ok)
+    default_players = "any" if current is None else current.players
+    default_plugged = 1 if current is None else _input_choice_for(current.controls)
+    default_one_handed = False if current is None else current.one_handed
+
+    language = typer.prompt("Language (or 'any')", default=default_lang)
+    kids = typer.confirm("Is anyone playing under 18?", default=default_kids)
     players = typer.prompt(
         "Solo, together, or any?",
-        default="any",
+        default=default_players,
         type=click.Choice(["solo", "together", "any"]),
         show_choices=False,
     )
     plugged = typer.prompt(
         "What's plugged in? 1) a gamepad or joystick  2) also a spinner or trackball  "
         "3) also a light gun",
-        default=1,
+        default=default_plugged,
         type=click.IntRange(1, 3),
     )
-    one_handed = typer.confirm("One hand or one button only?", default=False)
-    favourites = typer.prompt("Favourite games, comma-separated", default="", show_default=False)
-    persona = Persona(
+    one_handed = typer.confirm("One hand or one button only?", default=default_one_handed)
+    if current is not None and current.must_haves:
+        favourites = typer.prompt(
+            "Favourite games, comma-separated (or 'none')",
+            default=", ".join(current.must_haves),
+        )
+        must_haves = () if favourites.strip().lower() == "none" else _parse_must_haves(favourites)
+    else:
+        favourites = typer.prompt(
+            "Favourite games, comma-separated", default="", show_default=False
+        )
+        must_haves = _parse_must_haves(favourites)
+    controls = (
+        current.controls
+        if current is not None and plugged == default_plugged
+        else INPUT_CHOICES[plugged]
+    )
+    return Persona(
         name=name,
-        language=None if language.strip().lower() == "any" else language.strip(),
+        language=_parse_language(language),
         mature_ok=not kids,
         players=players,
-        controls=INPUT_CHOICES[plugged],
+        controls=controls,
         one_handed=one_handed,
-        must_haves=tuple(t.strip() for t in favourites.split(",") if t.strip()),
+        must_haves=must_haves,
     )
+
+
+@persona_app.command("add")
+def persona_add(name: str) -> None:
+    """Answer a few questions about who's playing."""
+    persona = _prompt_persona(name)
     save_persona(_db(_settings()), persona)
     typer.echo(f"Saved {name}.")
 
@@ -284,6 +421,78 @@ def persona_add(name: str) -> None:
 def persona_list() -> None:
     for name in list_personas(_db(_settings())):
         typer.echo(name)
+
+
+@persona_app.command("show")
+def persona_show(name: str) -> None:
+    """Show a persona's saved answers."""
+    who = _persona(_db(_settings()), name)
+    typer.echo(f"Name: {who.name}")
+    typer.echo(f"Language: {who.language or 'any'}")
+    typer.echo(f"Mature: {'yes' if who.mature_ok else 'no'}")
+    typer.echo(f"Players: {who.players}")
+    typer.echo(f"Controls: {_format_controls(who.controls)}")
+    typer.echo(f"One-handed: {'yes' if who.one_handed else 'no'}")
+    typer.echo(f"Must-haves: {', '.join(who.must_haves) if who.must_haves else 'none'}")
+
+
+@persona_app.command("edit")
+def persona_edit(
+    name: str,
+    language: Annotated[str | None, typer.Option(help="Language, or 'any'.")] = None,
+    mature: Annotated[
+        bool | None, typer.Option("--mature/--no-mature", help="Allow mature games.")
+    ] = None,
+    players: Annotated[
+        Literal["solo", "together", "any"] | None,
+        typer.Option(help="Solo, together, or any."),
+    ] = None,
+    controls: Annotated[
+        Literal["gamepad", "spinners", "lightgun"] | None,
+        typer.Option(help="What's plugged in."),
+    ] = None,
+    one_handed: Annotated[
+        bool | None,
+        typer.Option("--one-handed/--no-one-handed", help="One hand or one button only."),
+    ] = None,
+    must_haves: Annotated[
+        str | None,
+        typer.Option("--must-haves", help="Favourite games, comma-separated (empty to clear)."),
+    ] = None,
+) -> None:
+    """Update a persona's answers, interactively or with options."""
+    conn = _db(_settings())
+    who = _persona(conn, name)
+    options = (language, mature, players, controls, one_handed, must_haves)
+    if all(opt is None for opt in options):
+        updated = _prompt_persona(name, current=who)
+    else:
+        updated = Persona(
+            name=name,
+            language=who.language if language is None else _parse_language(language),
+            mature_ok=who.mature_ok if mature is None else mature,
+            players=who.players if players is None else players,
+            controls=who.controls if controls is None else CONTROLS_BY_NAME[controls],
+            one_handed=who.one_handed if one_handed is None else one_handed,
+            must_haves=who.must_haves if must_haves is None else _parse_must_haves(must_haves),
+        )
+    save_persona(conn, updated)
+    typer.echo(f"Saved {name}.")
+
+
+@persona_app.command("rm")
+def persona_rm(name: str) -> None:
+    """Remove a persona and its shelf."""
+    conn = _db(_settings())
+    _persona(conn, name)
+    try:
+        delete_persona(conn, name)
+    except PersonaOnTv as err:
+        typer.echo(
+            f"{name} is on the TV. Switch with 'infiltrator play <other>' before removing {name}."
+        )
+        raise typer.Exit(1) from err
+    typer.echo(f"Removed {name}.")
 
 
 def _persona(conn: sqlite3.Connection, name: str) -> Persona:
@@ -468,6 +677,20 @@ def shelf_drop(persona: str, title: str, verbose: Verbose = False) -> None:
     _tell_romm_or_shrug(settings, conn, verbose=verbose)
 
 
+@shelf_app.command("drops")
+def shelf_drops(persona: str, verbose: Verbose = False) -> None:
+    """List the games taken off this persona's shelf."""
+    conn = _db(_settings())
+    _persona(conn, persona)
+    rows = dropped_games(conn, persona)
+    if not rows:
+        typer.echo("No dropped games.")
+        return
+    for item in rows:
+        extra = f" [{item.family}]" if verbose else ""
+        typer.echo(f"{item.at[:10]}  {item.title}{extra}")
+
+
 @shelf_app.command("add")
 def shelf_add(persona: str, title: str, verbose: Verbose = False) -> None:
     """Put a game on the shelf. On a full shelf, the longest-shelved game makes room."""
@@ -605,6 +828,120 @@ def tune_set(
     choose_emulator(conn, family, emulator)
     typer.echo("Saved.")
     _follow_choice(config, conn, family, emulator)
+
+
+def _tuning_entries(
+    conn: sqlite3.Connection,
+) -> list[tuple[str, str, str | None, str | None, str | None]]:
+    """(title, set_name, chosen_emulator, device, settings) for every tuned or switched game."""
+    by_set = {
+        (r["emulator"], r["set_name"]): (r["family"], r["title"])
+        for r in conn.execute("SELECT emulator, set_name, family, title FROM games")
+    }
+    by_family = family_titles(conn)
+    choices = emulator_choices(conn)
+    entries: list[tuple[str, str, str | None, str | None, str | None]] = []
+    seen_families: set[str] = set()
+    for row in list_tuning(conn):
+        info = by_set.get((row["emulator"], row["set_name"]))
+        family = info[0] if info else row["set_name"]
+        name = (info[1] if info and info[1] else None) or by_family.get(family) or row["set_name"]
+        seen_families.add(family)
+        entries.append((name, row["set_name"], choices.get(family), row["device"], row["settings"]))
+    for family, chosen in choices.items():
+        if family not in seen_families:
+            entries.append((by_family.get(family, family), family, chosen, None, None))
+    return sorted(entries, key=lambda e: (e[0].casefold(), e[3] or "", e[1]))
+
+
+@tune_app.command("list")
+def tune_list(verbose: Verbose = False) -> None:
+    """List tuned games and games switched to another emulator."""
+    entries = _tuning_entries(_db(_settings()))
+    if not entries:
+        typer.echo("No tuned games.")
+        return
+    for name, set_name, chosen, device, settings in entries:
+        extra = f" [{set_name}]" if verbose else ""
+        emu = f" ({chosen})" if chosen else ""
+        if device is not None:
+            typer.echo(f"{name}{extra}{emu} on {device}: {settings}")
+        else:
+            typer.echo(f"{name}{extra}{emu}")
+
+
+def _match_tuned(
+    conn: sqlite3.Connection, names: set[str], families: set[str]
+) -> tuple[list[Key], set[str]]:
+    names_cf = {n.casefold() for n in names}
+    families_cf = {f.casefold() for f in families}
+    tuning_keys = sorted(
+        {
+            (r["emulator"], r["set_name"])
+            for r in list_tuning(conn)
+            if r["set_name"].casefold() in names_cf
+        }
+    )
+    matched_families = {f for f in emulator_choices(conn) if f.casefold() in families_cf}
+    return tuning_keys, matched_families
+
+
+def _tuned_targets(
+    config: Settings, conn: sqlite3.Connection, game: str
+) -> tuple[list[Key], set[str]]:
+    """Find saved control_tuning keys and game_emulators families for a title or set name."""
+    rows = conn.execute(
+        "SELECT set_name, family FROM games "
+        "WHERE title = ? COLLATE NOCASE OR set_name = ? COLLATE NOCASE "
+        "OR family = ? COLLATE NOCASE",
+        (game, game, game),
+    ).fetchall()
+    families = {r["family"] for r in rows} | {game}
+    names = {r["set_name"] for r in rows} | families
+    tuning_keys, matched_families = _match_tuned(conn, names, families)
+    if tuning_keys or matched_families:
+        return tuning_keys, matched_families
+    try:
+        dat_families = families_titled(load_dats(config)[DEFAULT_EMULATOR], game)
+    except Exception:
+        return [], set()
+    return _match_tuned(conn, dat_families, dat_families)
+
+
+def _sync_tv_or_shrug(config: Settings, conn: sqlite3.Connection, verbose: bool) -> None:
+    try:
+        _library_ready(config)
+        _sync_tv(config, load_dats(config), conn)
+    except Exception as err:
+        typer.echo("The TV will catch up shortly.")
+        if verbose:
+            typer.echo(f"  ({type(err).__name__}: {err})")
+
+
+@tune_app.command("rm")
+def tune_rm(
+    game: str,
+    device: Annotated[str | None, typer.Option(help="Remove tuning for this device only.")] = None,
+    verbose: Verbose = False,
+) -> None:
+    """Remove saved control tuning (and emulator choice, unless --device is given)."""
+    config = _settings()
+    conn = _db(config)
+    tuning_keys, families = _tuned_targets(config, conn, game)
+    removed_tuning = sum(delete_tuning(conn, emu, s, device=device) for emu, s in tuning_keys)
+    if device is not None:
+        if removed_tuning == 0:
+            typer.echo(f"No tuning for {game} on {device}.")
+            raise typer.Exit(1)
+        typer.echo("Removed.")
+        return
+    removed_emulator = any(remove_emulator_choice(conn, family) for family in families)
+    if removed_tuning == 0 and not removed_emulator:
+        typer.echo(f"No tuning for {game}.")
+        raise typer.Exit(1)
+    typer.echo("Removed.")
+    if removed_emulator and tv_persona(conn) is not None:
+        _sync_tv_or_shrug(config, conn, verbose)
 
 
 def _family_held_for(settings: Settings, game_title: str, emulator: str | None) -> str | None:
