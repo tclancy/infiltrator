@@ -18,7 +18,7 @@ from infiltrator.catalogue.emulators import (
     remove_emulator_choice,
 )
 from infiltrator.catalogue.games import family_titles, library_counts, sync_games
-from infiltrator.catalogue.issues import list_issues, log_issue
+from infiltrator.catalogue.issues import list_issues, log_issue, open_issue_keys, resolve_issue
 from infiltrator.catalogue.tuning import delete_tuning, list_tuning, set_tuning
 from infiltrator.catalogue.tv import (
     demo_since,
@@ -587,8 +587,10 @@ def shelf_show(persona: str) -> None:
     rows = current_shelf(conn, persona)
     if not rows:
         typer.echo("The shelf is empty. Try: infiltrator shelf build " + persona)
+    flagged = open_issue_keys(conn)
     for row in rows:
-        typer.echo(row["title"])
+        note = " (open issue)" if _key(row) in flagged else ""
+        typer.echo(f"{row['title']}{note}")
 
 
 def _key(row: sqlite3.Row) -> Key:
@@ -763,19 +765,46 @@ def issue_log(
     if found is None:
         typer.echo(f"Couldn't find {game}.")
         raise typer.Exit(1)
-    log_issue(conn, *found, device, note)
-    typer.echo("Noted.")
+    issue_id = log_issue(conn, *found, device, note)
+    typer.echo(f"Noted (#{issue_id}).")
+
+
+@issue_app.command("resolve")
+def issue_resolve(issue_id: int) -> None:
+    """Mark an open issue resolved."""
+    conn = _db(_settings())
+    if not resolve_issue(conn, issue_id):
+        typer.echo(f"No open issue #{issue_id}.")
+        raise typer.Exit(1)
+    typer.echo(f"Resolved #{issue_id}.")
 
 
 @issue_app.command("list")
-def issue_list(verbose: Verbose = False) -> None:
+def issue_list(
+    game: Annotated[str | None, typer.Option(help="Only issues for this game.")] = None,
+    device: Annotated[str | None, typer.Option(help="Only issues on this device.")] = None,
+    include_resolved: Annotated[
+        bool, typer.Option("--all", help="Include resolved issues.")
+    ] = False,
+    verbose: Verbose = False,
+) -> None:
     conn = _db(_settings())
+    key = None
+    if game is not None:
+        key = _choosable_for_title(conn, game)
+        if key is None:
+            typer.echo(f"Couldn't find {game}.")
+            raise typer.Exit(1)
     rows = conn.execute("SELECT emulator, set_name, title FROM games")
     titles = {(r["emulator"], r["set_name"]): r["title"] for r in rows}
-    for row in list_issues(conn):
+    for row in list_issues(conn, include_resolved=include_resolved, device=device, key=key):
         name = titles.get((row["emulator"], row["set_name"]), row["set_name"])
         extra = f" [{row['set_name']}]" if verbose else ""
-        typer.echo(f"{row['at'][:10]}  {name}{extra} on {row['device']}: {row['note']}")
+        status = " [resolved]" if row["resolved_at"] else ""
+        typer.echo(
+            f"#{row['id']}  {row['at'][:10]}  {name}{extra} on {row['device']}: "
+            f"{row['note']}{status}"
+        )
 
 
 def _emulator_refusal(settings: Settings, emulator: str) -> str | None:
