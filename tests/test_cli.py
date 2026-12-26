@@ -1274,3 +1274,28 @@ def test_issue_log_finds_a_chosen_fbneo_only_game(fbneo_only_tv):
     assert [(r["emulator"], r["set_name"]) for r in list_issues(catalogue())] == [
         ("fbneo", "alpha")
     ]
+
+
+def test_issue_resolve_filters_and_shelf_warning(home):
+    stock_drop(home, "alpha", "delta")
+    run("persona", "add", "tom", input="\n\n\n\n\n\n")
+    run("shelf", "build", "tom")
+    logged = run("issue", "log", "Alpha Blaster", "--device", "sabrina", "--note", "froze")
+    assert logged.exit_code == 0 and "#1" in logged.output
+    run("issue", "log", "Delta", "--device", "deck", "--note", "quiet")
+
+    shown = run("shelf", "show", "tom").output.splitlines()
+    assert shown == ["Alpha Blaster (open issue)", "Delta (open issue)"]
+    assert "Delta" not in run("issue", "list", "--device", "sabrina").output
+    assert "Alpha Blaster" not in run("issue", "list", "--game", "Delta").output
+    assert run("issue", "list", "--game", "No Such Game").exit_code == 1
+
+    resolved = run("issue", "resolve", "1")
+    assert resolved.exit_code == 0 and "Resolved #1." in resolved.output
+    assert run("issue", "resolve", "1").exit_code == 1
+    assert "Alpha Blaster" not in run("issue", "list").output
+    assert "[resolved]" in run("issue", "list", "--all").output
+    assert run("shelf", "show", "tom").output.splitlines() == [
+        "Alpha Blaster",
+        "Delta (open issue)",
+    ]
