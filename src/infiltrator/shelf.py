@@ -344,16 +344,22 @@ def fill_shelf(
     return _fill(conn, p, size, _ranked(conn, p), now(), emulators, budget)
 
 
-def _ranked_arrivals(conn: sqlite3.Connection, p: Persona, arrived: set[str]) -> list[sqlite3.Row]:
+def _arrived(g: sqlite3.Row, arrived: set[str] | set[Key]) -> bool:
+    return g["set_name"] in arrived or key(g) in arrived
+
+
+def _ranked_arrivals(
+    conn: sqlite3.Connection, p: Persona, arrived: set[str] | set[Key]
+) -> list[sqlite3.Row]:
     """Arrivals only, chosen one per family among themselves: a new clone of an old game counts."""
-    return _rank(conn, p, [g for g in eligible(conn, p) if g["set_name"] in arrived])
+    return _rank(conn, p, [g for g in eligible(conn, p) if _arrived(g, arrived)])
 
 
 def demo_shelf(
     conn: sqlite3.Connection,
     p: Persona,
     size: int,
-    arrived: set[str],
+    arrived: set[str] | set[Key],
     now: Callable[[], str] = utcnow,
     emulators: Collection[str] = MAME_ONLY,
     budget: Budget = DEFAULT_BUDGET,
@@ -370,7 +376,7 @@ def fill_demo_shelf(
     conn: sqlite3.Connection,
     p: Persona,
     size: int,
-    arrived: set[str],
+    arrived: set[str] | set[Key],
     now: Callable[[], str] = utcnow,
     emulators: Collection[str] = MAME_ONLY,
     budget: Budget = DEFAULT_BUDGET,

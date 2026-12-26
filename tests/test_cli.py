@@ -1218,3 +1218,59 @@ def test_shelf_build_leaves_an_oversized_game_off(home):
     run("persona", "add", "tom", input="\n\n\n\n\n\n")
     _measure("alpha", 80)
     assert run("shelf", "build", "tom").output == "Delta\n"
+
+
+def test_shelf_size_on_an_empty_shelf_stops_after_the_hint(home):
+    run("persona", "add", "tom", input="\n\n\n\n\n\n")
+    result = run("shelf", "size", "tom")
+    assert result.exit_code == 0, result.output
+    assert result.output.strip() == "The shelf is empty. Try: infiltrator shelf build tom"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("shelf", "build", "tom", "-v"),
+        ("shelf", "rotate", "tom", "-v"),
+        ("shelf", "drop", "tom", "Alpha Blaster", "-v"),
+        ("shelf", "add", "tom", "Delta", "-v"),
+    ],
+)
+def test_shelf_commands_accept_verbose_and_show_why_they_failed(home, tv, command):
+    shelf, _ = tv
+    stock_drop(home, "alpha", "delta")
+    run("persona", "add", "tom", input="\n\n\n\n\n\n")
+    run("play", "tom")
+    (shelf / "stranger.zip").write_bytes(b"hand placed")
+    result = run(*command)
+    assert result.exit_code == 1
+    assert result.output.startswith("Try again later!\n")
+    assert "PublishError" in result.output and "stranger.zip" in result.output
+
+
+def test_play_new_includes_fbneo_only_arrivals(fbneo_only_tv):
+    mame_tv, fbneo_folder, held = fbneo_only_tv
+    delta_zip = held.parent.parent / "library" / DEFAULT_EMULATOR / "delta.zip"
+    os.utime(delta_zip, (A_MONTH_AGO, A_MONTH_AGO))
+    with catalogue() as conn:
+        conn.execute(
+            "UPDATE arrivals SET arrived_at = ? WHERE emulator = ? AND set_name = 'delta'",
+            ("2025-10-12T12:00:00+00:00", DEFAULT_EMULATOR),
+        )
+    assert tune("Alpha Blaster", "--emulator", "fbneo").exit_code == 0
+    result = run("play", "tom", "--new")
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == ["Alpha Blaster"]
+    assert on_tv(fbneo_folder) == ["alpha"] and on_tv(mame_tv) == []
+
+
+def test_issue_log_finds_a_chosen_fbneo_only_game(fbneo_only_tv):
+    tune("Alpha Blaster", "--emulator", "fbneo")
+    result = run("issue", "log", "Alpha Blaster", "--device", "sabrina", "--note", "audio glitch")
+    assert result.exit_code == 0, result.output
+    assert "Alpha Blaster on sabrina: audio glitch" in run("issue", "list").output
+    from infiltrator.catalogue.issues import list_issues
+
+    assert [(r["emulator"], r["set_name"]) for r in list_issues(catalogue())] == [
+        ("fbneo", "alpha")
+    ]

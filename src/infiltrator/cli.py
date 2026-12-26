@@ -9,7 +9,7 @@ import click
 import typer
 
 from infiltrator.catalogue import connect
-from infiltrator.catalogue.arrivals import arrived_since, window_start
+from infiltrator.catalogue.arrivals import arrived_keys_since, window_start
 from infiltrator.catalogue.emulators import choose_emulator, families_on
 from infiltrator.catalogue.games import sync_games
 from infiltrator.catalogue.issues import list_issues, log_issue
@@ -22,6 +22,7 @@ from infiltrator.library import emulator_dir, move_flat_library
 from infiltrator.metadata import load_metadata
 from infiltrator.names import Key, set_label, title
 from infiltrator.personas import (
+    CHOOSABLE,
     GAMEPAD,
     LIGHT_GUN,
     SPINNERS,
@@ -140,7 +141,7 @@ def _top_up(settings: Settings, conn: sqlite3.Connection, who: Persona) -> None:
     if since is None:
         fill_shelf(conn, who, settings.shelf_size, emulators=shown, budget=settings.budget)
     else:
-        arrived = arrived_since(conn, DEFAULT_EMULATOR, since)
+        arrived = arrived_keys_since(conn, shown, since)
         fill_demo_shelf(
             conn, who, settings.shelf_size, arrived, emulators=shown, budget=settings.budget
         )
@@ -331,8 +332,8 @@ def _play_new(persona: str, days: int, verbose: bool) -> None:
         _library_ready(settings)
         dats = load_dats(settings)
         preflight(settings)
-        arrived = arrived_since(conn, DEFAULT_EMULATOR, since)
         shown = shown_emulators(settings)
+        arrived = arrived_keys_since(conn, shown, since)
         if not demo_shelf(
             conn, who, settings.shelf_size, arrived, emulators=shown, budget=settings.budget
         ):
@@ -349,7 +350,7 @@ def _play_new(persona: str, days: int, verbose: bool) -> None:
 
 @contextmanager
 def _changing_shelf(
-    settings: Settings, conn: sqlite3.Connection, who: Persona
+    settings: Settings, conn: sqlite3.Connection, who: Persona, verbose: bool = False
 ) -> Iterator[frozenset[str]]:
     """Around a shelf change: refuse before it if the TV can't follow, publish after it.
 
@@ -357,7 +358,7 @@ def _changing_shelf(
     emulators the TV can show, for the change to place games with.
     """
     on_tv = tv_persona(conn) == who.name
-    with _or_try_again_later(verbose=False):
+    with _or_try_again_later(verbose):
         _library_ready(settings)
         dats = load_dats(settings) if on_tv else {}
         if on_tv:
@@ -401,6 +402,7 @@ def shelf_size(persona: str) -> None:
     rows = current_shelf(conn, persona)
     if not rows:
         typer.echo("The shelf is empty. Try: infiltrator shelf build " + persona)
+        return
     book = shelf_ledger(conn, persona, settings.budget)
     lines = _size_lines(rows, book)
     width = max(len("Total"), *(len(name) for name, _size in lines or [("", 0)]))
@@ -411,30 +413,32 @@ def shelf_size(persona: str) -> None:
 
 
 @shelf_app.command("build")
-def shelf_build(persona: str) -> None:
+def shelf_build(persona: str, verbose: Verbose = False) -> None:
     settings = _settings()
     conn = _db(settings)
     who = _persona(conn, persona)
-    with _changing_shelf(settings, conn, who) as shown:
+    with _changing_shelf(settings, conn, who, verbose=verbose) as shown:
         build_shelf(conn, who, settings.shelf_size, emulators=shown, budget=settings.budget)
-    _tell_romm_or_shrug(settings, conn, verbose=False)
+    _tell_romm_or_shrug(settings, conn, verbose=verbose)
     shelf_show(persona)
 
 
 @shelf_app.command("rotate")
-def shelf_rotate(persona: str, count: Annotated[int, typer.Option(min=1)] = 1) -> None:
+def shelf_rotate(
+    persona: str, count: Annotated[int, typer.Option(min=1)] = 1, verbose: Verbose = False
+) -> None:
     """Swap the longest-shelved games for fresh ones."""
     settings = _settings()
     conn = _db(settings)
     who = _persona(conn, persona)
-    with _changing_shelf(settings, conn, who) as shown:
+    with _changing_shelf(settings, conn, who, verbose=verbose) as shown:
         out, incoming = rotate(
             conn, who, settings.shelf_size, count, emulators=shown, budget=settings.budget
         )
     if not incoming:
         typer.echo("Nothing new to rotate in.")
     _echo_moves(conn, out, incoming)
-    _tell_romm_or_shrug(settings, conn, verbose=False)
+    _tell_romm_or_shrug(settings, conn, verbose=verbose)
 
 
 def _titles(conn: sqlite3.Connection) -> dict[str, str]:
@@ -453,25 +457,25 @@ def _echo_moves(conn: sqlite3.Connection, out: list[str], incoming: list[str]) -
 
 
 @shelf_app.command("drop")
-def shelf_drop(persona: str, title: str) -> None:
+def shelf_drop(persona: str, title: str, verbose: Verbose = False) -> None:
     """Take a game off the shelf and keep it off until you add it back."""
     settings = _settings()
     conn = _db(settings)
     who = _persona(conn, persona)
-    with _changing_shelf(settings, conn, who) as shown:
+    with _changing_shelf(settings, conn, who, verbose=verbose) as shown:
         dropped = drop(conn, who, title, emulators=shown)
     typer.echo(f"Out: {dropped}")
-    _tell_romm_or_shrug(settings, conn, verbose=False)
+    _tell_romm_or_shrug(settings, conn, verbose=verbose)
 
 
 @shelf_app.command("add")
-def shelf_add(persona: str, title: str) -> None:
+def shelf_add(persona: str, title: str, verbose: Verbose = False) -> None:
     """Put a game on the shelf. On a full shelf, the longest-shelved game makes room."""
     settings = _settings()
     conn = _db(settings)
     who = _persona(conn, persona)
     try:
-        with _changing_shelf(settings, conn, who) as shown:
+        with _changing_shelf(settings, conn, who, verbose=verbose) as shown:
             out, incoming = add(
                 conn, who, title, settings.shelf_size, emulators=shown, budget=settings.budget
             )
@@ -482,7 +486,7 @@ def shelf_add(persona: str, title: str) -> None:
         _echo_awaited_bios(settings, conn, title)
         raise
     _echo_moves(conn, out, incoming)
-    _tell_romm_or_shrug(settings, conn, verbose=False)
+    _tell_romm_or_shrug(settings, conn, verbose=verbose)
 
 
 def _set_for_title(conn: sqlite3.Connection, game_title: str) -> str | None:
@@ -499,6 +503,32 @@ def _set_for_title(conn: sqlite3.Connection, game_title: str) -> str | None:
     return best["set_name"]
 
 
+def _choosable_for_title(conn: sqlite3.Connection, game_title: str) -> Key | None:
+    """The choosable set a person means by this title (MAME, or a chosen FBNeo-only game)."""
+    wanted = game_title.casefold()
+    rows = [
+        r
+        for r in conn.execute(CHOOSABLE, {"mame": DEFAULT_EMULATOR}).fetchall()
+        if (r["title"] or "").casefold() == wanted
+    ]
+    if not rows:
+        return None
+    shelved = {
+        (r["emulator"], r["set_name"])
+        for r in conn.execute("SELECT emulator, set_name FROM shelf").fetchall()
+    }
+    best = min(
+        rows,
+        key=lambda r: (
+            (r["emulator"], r["set_name"]) not in shelved,
+            r["emulator"] != DEFAULT_EMULATOR,
+            r["parent"] is not None,
+            r["set_name"],
+        ),
+    )
+    return (best["emulator"], best["set_name"])
+
+
 @issue_app.command("log")
 def issue_log(
     game: str,
@@ -506,11 +536,11 @@ def issue_log(
     note: Annotated[str, typer.Option(help="What happened.")],
 ) -> None:
     conn = _db(_settings())
-    set_name = _set_for_title(conn, game)
-    if set_name is None:
+    found = _choosable_for_title(conn, game)
+    if found is None:
         typer.echo(f"Couldn't find {game}.")
         raise typer.Exit(1)
-    log_issue(conn, DEFAULT_EMULATOR, set_name, device, note)
+    log_issue(conn, *found, device, note)
     typer.echo("Noted.")
 
 

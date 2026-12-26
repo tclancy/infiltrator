@@ -1,8 +1,11 @@
 """When each set first arrived in the library, and what counts as new."""
 
 import sqlite3
+from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+
+from infiltrator.names import Key
 
 
 def mtime_utc(path: Path) -> str:
@@ -22,6 +25,25 @@ def arrived_since(conn: sqlite3.Connection, emulator: str, since: str) -> set[st
     start = datetime.fromisoformat(since)
     rows = conn.execute("SELECT set_name, arrived_at FROM arrivals WHERE emulator = ?", (emulator,))
     return {r["set_name"] for r in rows if datetime.fromisoformat(r["arrived_at"]) >= start}
+
+
+def arrived_keys_since(
+    conn: sqlite3.Connection, emulators: Collection[str], since: str
+) -> set[Key]:
+    """Sets across `emulators` that arrived at or after `since`, as (emulator, set_name)."""
+    if not emulators:
+        return set()
+    start = datetime.fromisoformat(since)
+    marks = ", ".join("?" * len(emulators))
+    rows = conn.execute(
+        f"SELECT emulator, set_name, arrived_at FROM arrivals WHERE emulator IN ({marks})",
+        tuple(emulators),
+    )
+    return {
+        (r["emulator"], r["set_name"])
+        for r in rows
+        if datetime.fromisoformat(r["arrived_at"]) >= start
+    }
 
 
 def window_start(days: int, now: datetime | None = None) -> str:

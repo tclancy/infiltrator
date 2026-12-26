@@ -6,7 +6,9 @@ and gives each person in the house a small shelf of games that rotates.
 Named for the C64 game and its hero, Johnny "Jimbo Baby" McGibbits: slip into the stack,
 make it work, sneak back out.
 
-Status: part 1 (the shelf brain) in progress. See `docs/superpowers/`.
+Status: shelf brain, RomM publishing (including collection mode), per-game FBNeo switching,
+FBNeo-only games, rolling-window demos, named drop/add, and shelf budgets are implemented.
+See `docs/superpowers/`.
 
 Infiltrator never downloads, links to or ships ROMs. It only handles files you already have.
 
