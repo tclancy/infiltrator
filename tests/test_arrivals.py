@@ -5,7 +5,7 @@ import pytest
 from conftest import chips_for, make_zip
 
 from infiltrator.catalogue import connect
-from infiltrator.catalogue.arrivals import arrived_since, window_start
+from infiltrator.catalogue.arrivals import arrived_keys_since, arrived_since, window_start
 from infiltrator.catalogue.games import sync_games
 from infiltrator.dat import DEFAULT_EMULATOR, load_dat
 
@@ -110,3 +110,21 @@ def test_arrivals_are_per_emulator(lib):
     )
     assert arrived_since(conn, DEFAULT_EMULATOR, window_start(1, NOW)) == {"alpha"}
     assert arrived_since(conn, "fbneo", window_start(1, NOW)) == {"beta"}
+
+
+def test_arrived_keys_since_spans_emulators(lib):
+    _, _, conn = lib
+    arrive(conn, "alpha", NOW - timedelta(hours=1))
+    conn.execute(
+        "INSERT INTO arrivals (emulator, set_name, arrived_at) VALUES ('fbneo', 'beta', ?)",
+        ((NOW - timedelta(hours=1)).isoformat(),),
+    )
+    conn.execute(
+        "INSERT INTO arrivals (emulator, set_name, arrived_at) VALUES ('fbneo', 'gamma', ?)",
+        ((NOW - timedelta(hours=48)).isoformat(),),
+    )
+    assert arrived_keys_since(conn, (), window_start(1, NOW)) == set()
+    assert arrived_keys_since(conn, (DEFAULT_EMULATOR, "fbneo"), window_start(1, NOW)) == {
+        (DEFAULT_EMULATOR, "alpha"),
+        ("fbneo", "beta"),
+    }
