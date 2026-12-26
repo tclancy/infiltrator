@@ -29,7 +29,7 @@ from infiltrator.personas import (
     save_persona,
 )
 from infiltrator.romm import RommClient
-from infiltrator.shelf import drop, dropped_games
+from infiltrator.shelf import add, build_shelf, drop, dropped_games
 from infiltrator.sizes import MB
 
 runner = CliRunner()
@@ -204,9 +204,24 @@ def test_delete_persona_cleans_all_persona_tables_and_refuses_tv_persona(tmp_pat
     save_persona(conn, kids)
     add_game(conn, "alpha", title="Alpha Blaster")
     add_game(conn, "delta", title="Delta")
+    add_game(conn, "beta", title="Beta Force")
+    build_shelf(conn, tom, 6)
+    build_shelf(conn, kids, 6)
     drop(conn, tom, "Alpha Blaster")
     drop(conn, kids, "Delta")
     set_tv_persona(conn, "tom")
+
+    def owners(table: str, col: str = "persona") -> set[str]:
+        return {r[col] for r in conn.execute(f"SELECT {col} FROM {table}").fetchall()}
+
+    for table, col in [
+        ("personas", "name"),
+        ("must_haves", "persona"),
+        ("shelf", "persona"),
+        ("shelf_drops", "persona"),
+        ("shelf_history", "persona"),
+    ]:
+        assert owners(table, col) == {"tom", "kids"}, table
 
     with pytest.raises(PersonaOnTv):
         delete_persona(conn, "tom")
@@ -216,12 +231,15 @@ def test_delete_persona_cleans_all_persona_tables_and_refuses_tv_persona(tmp_pat
         delete_persona(conn, "nobody")
 
     delete_persona(conn, "kids")
-    assert conn.execute("SELECT name FROM personas").fetchall()[0]["name"] == "tom"
-    assert conn.execute("SELECT persona FROM must_haves").fetchall()[0]["persona"] == "tom"
-    assert conn.execute("SELECT persona FROM shelf_drops").fetchall()[0]["persona"] == "tom"
-    assert all(
-        r["persona"] == "tom" for r in conn.execute("SELECT persona FROM shelf_history").fetchall()
-    )
+    assert [r["name"] for r in conn.execute("SELECT name FROM personas").fetchall()] == ["tom"]
+    assert [r["persona"] for r in conn.execute("SELECT persona FROM must_haves").fetchall()] == [
+        "tom"
+    ]
+    assert [r["persona"] for r in conn.execute("SELECT persona FROM shelf_drops").fetchall()] == [
+        "tom"
+    ]
+    assert owners("shelf") == {"tom"}
+    assert owners("shelf_history") == {"tom"}
 
 
 def test_dropped_games_resolves_titles_and_falls_back_to_family(tmp_path):
@@ -234,8 +252,26 @@ def test_dropped_games_resolves_titles_and_falls_back_to_family(tmp_path):
     drop(conn, tom, "Alpha Blaster")
     with conn:
         conn.execute("DELETE FROM games WHERE set_name = 'delta'")
-    items = dropped_games(conn, "tom")
+    items = dropped_games(conn, tom)
     assert [(d.family, d.title) for d in items] == [("alpha", "Alpha Blaster"), ("delta", "delta")]
+
+
+def test_dropped_games_uses_persona_eligible_clone_title_for_round_trip(tmp_path):
+    conn = connect(tmp_path / "c.db")
+    tom = Persona("tom", language="English")
+    save_persona(conn, tom)
+    add_game(conn, "puckman", family="puckman", parent=None, title="PuckMan", language="Japanese")
+    add_game(
+        conn, "pacman", family="puckman", parent="puckman", title="Pac-Man", language="English"
+    )
+
+    assert drop(conn, tom, "Pac-Man") == "Pac-Man"
+    items = dropped_games(conn, tom)
+    assert [(d.family, d.title) for d in items] == [("puckman", "Pac-Man")]
+
+    out, incoming = add(conn, tom, items[0].title, 6)
+    assert out == [] and incoming == ["pacman"]
+    assert dropped_games(conn, tom) == []
 
 
 def test_tuning_and_emulator_helpers(tmp_path):
@@ -512,6 +548,26 @@ def test_shelf_drops_unknown_persona_fails(home):
     assert "persona add nobody" in result.output
 
 
+def test_shelf_drops_shows_eligible_clone_title_that_shelf_add_accepts(home):
+    run("persona", "add", "tom", input="\n\n\n\n\n\n")
+    conn = catalogue()
+    add_game(conn, "puckman", family="puckman", parent=None, title="PuckMan", language="Japanese")
+    add_game(
+        conn, "pacman", family="puckman", parent="puckman", title="Pac-Man", language="English"
+    )
+
+    assert run("shelf", "drop", "tom", "Pac-Man").exit_code == 0
+    drops = run("shelf", "drops", "tom")
+    assert drops.exit_code == 0, drops.output
+    listed_title = drops.output.strip().split("  ", 1)[1]
+    assert listed_title == "Pac-Man"
+
+    restored = run("shelf", "add", "tom", listed_title)
+    assert restored.exit_code == 0, restored.output
+    assert "In: Pac-Man" in restored.output
+    assert run("shelf", "drops", "tom").output == "No dropped games.\n"
+
+
 # --- infiltrator tune list / rm ---
 
 
@@ -622,3 +678,19 @@ def test_tune_rm_works_for_game_waiting_on_bios(fbneo_only_tv):
     assert result.exit_code == 0, result.output
     assert choices() == [] and tunings() == []
     assert run("tune", "list").output == "No tuned games.\n"
+
+
+def test_tune_rm_clears_all_matching_families_from_game_emulators(home):
+    conn = catalogue()
+    add_game(conn, "alpha", family="alpha", title="Twin Title")
+    add_game(conn, "delta", family="delta", title="Twin Title")
+    set_tuning(conn, DEFAULT_EMULATOR, "alpha", "sabrina", "remap1")
+    set_tuning(conn, DEFAULT_EMULATOR, "delta", "sabrina", "remap2")
+    choose_emulator(conn, "alpha", FBNEO)
+    choose_emulator(conn, "delta", FBNEO)
+
+    result = run("tune", "rm", "Twin Title")
+    assert result.exit_code == 0, result.output
+    assert result.output == "Removed.\n"
+    assert tunings() == []
+    assert choices() == []

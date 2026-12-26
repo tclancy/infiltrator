@@ -409,10 +409,17 @@ class DroppedGame:
     at: str
 
 
-def dropped_games(conn: sqlite3.Connection, persona: str) -> list[DroppedGame]:
+def dropped_games(conn: sqlite3.Connection, p: Persona) -> list[DroppedGame]:
     """The games this persona dropped, by title, with when each was dropped."""
+    rows = conn.execute(
+        "SELECT family, at FROM shelf_drops WHERE persona = ?", (p.name,)
+    ).fetchall()
+    if not rows:
+        return []
     titles = family_titles(conn)
-    rows = conn.execute("SELECT family, at FROM shelf_drops WHERE persona = ?", (persona,))
+    for g in pick_one_per_family(eligible(conn, p, ignore_drops=True), p):
+        if g["title"]:
+            titles[g["family"]] = g["title"]
     items = [DroppedGame(r["family"], titles.get(r["family"], r["family"]), r["at"]) for r in rows]
     return sorted(items, key=lambda d: (d.title.casefold(), d.family))
 

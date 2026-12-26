@@ -681,8 +681,8 @@ def shelf_drop(persona: str, title: str, verbose: Verbose = False) -> None:
 def shelf_drops(persona: str, verbose: Verbose = False) -> None:
     """List the games taken off this persona's shelf."""
     conn = _db(_settings())
-    _persona(conn, persona)
-    rows = dropped_games(conn, persona)
+    who = _persona(conn, persona)
+    rows = dropped_games(conn, who)
     if not rows:
         typer.echo("No dropped games.")
         return
@@ -935,8 +935,8 @@ def tune_rm(
             raise typer.Exit(1)
         typer.echo("Removed.")
         return
-    removed_emulator = any(remove_emulator_choice(conn, family) for family in families)
-    if removed_tuning == 0 and not removed_emulator:
+    removed_emulator = sum(1 for family in sorted(families) if remove_emulator_choice(conn, family))
+    if removed_tuning == 0 and removed_emulator == 0:
         typer.echo(f"No tuning for {game}.")
         raise typer.Exit(1)
     typer.echo("Removed.")
