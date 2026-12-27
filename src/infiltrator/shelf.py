@@ -18,8 +18,10 @@ shelved cannot grow the shelf past the budget either.
 import sqlite3
 from collections import defaultdict
 from collections.abc import Callable, Collection
+from dataclasses import dataclass
 
 from infiltrator.catalogue import utcnow
+from infiltrator.catalogue.games import family_titles
 from infiltrator.dat import DEFAULT_EMULATOR
 from infiltrator.names import Key, set_label
 from infiltrator.personas import Persona, eligible, is_must_have
@@ -398,6 +400,28 @@ def _titled(conn: sqlite3.Connection, p: Persona, title: str) -> list[sqlite3.Ro
     if not rows:
         raise LookupError(f"no game called {title!r} that {p.name} can play")
     return rows
+
+
+@dataclass(frozen=True)
+class DroppedGame:
+    family: str
+    title: str
+    at: str
+
+
+def dropped_games(conn: sqlite3.Connection, p: Persona) -> list[DroppedGame]:
+    """The games this persona dropped, by title, with when each was dropped."""
+    rows = conn.execute(
+        "SELECT family, at FROM shelf_drops WHERE persona = ?", (p.name,)
+    ).fetchall()
+    if not rows:
+        return []
+    titles = family_titles(conn)
+    for g in pick_one_per_family(eligible(conn, p, ignore_drops=True), p):
+        if g["title"]:
+            titles[g["family"]] = g["title"]
+    items = [DroppedGame(r["family"], titles.get(r["family"], r["family"]), r["at"]) for r in rows]
+    return sorted(items, key=lambda d: (d.title.casefold(), d.family))
 
 
 def drop(
