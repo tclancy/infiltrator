@@ -11,15 +11,10 @@ import typer
 
 from infiltrator.catalogue import connect
 from infiltrator.catalogue.arrivals import arrived_keys_since, window_start
-from infiltrator.catalogue.emulators import (
-    choose_emulator,
-    emulator_choices,
-    families_on,
-    remove_emulator_choice,
-)
-from infiltrator.catalogue.games import family_titles, library_counts, sync_games
+from infiltrator.catalogue.emulators import choose_emulator, remove_emulator_choice
+from infiltrator.catalogue.games import library_counts
 from infiltrator.catalogue.issues import list_issues, log_issue, open_issue_keys, resolve_issue
-from infiltrator.catalogue.tuning import delete_tuning, list_tuning, set_tuning
+from infiltrator.catalogue.tuning import delete_tuning, set_tuning
 from infiltrator.catalogue.tv import (
     demo_since,
     end_demo,
@@ -28,14 +23,29 @@ from infiltrator.catalogue.tv import (
     start_demo,
     tv_persona,
 )
+from infiltrator.choices import (
+    awaited_bios_notes,
+    emulator_refusal,
+    family_held_for,
+    follow_choice,
+    sync_library,
+    wanted_sets,
+)
 from infiltrator.config import Settings, load_settings
-from infiltrator.dat import DEFAULT_EMULATOR, FBNEO, IS_BIOS, Dat
-from infiltrator.dats import Wanted, load_dats, wanted_for
-from infiltrator.library import emulator_dir, move_flat_library
-from infiltrator.metadata import load_metadata
+from infiltrator.dat import DEFAULT_EMULATOR, IS_BIOS, Dat
+from infiltrator.dats import load_dats
+from infiltrator.library import move_flat_library
+from infiltrator.lookup import (
+    choosable_for_title,
+    family_of,
+    label_titles,
+    set_for_title,
+    set_titles,
+    tuned_targets,
+    tuning_entries,
+)
 from infiltrator.names import Key, set_label, title
 from infiltrator.personas import (
-    CHOOSABLE,
     GAMEPAD,
     LIGHT_GUN,
     SPINNERS,
@@ -46,7 +56,6 @@ from infiltrator.personas import (
     load_persona,
     save_persona,
 )
-from infiltrator.rebuild import bios_ready
 from infiltrator.safety import DropFolderBusy
 from infiltrator.shelf import (
     add,
@@ -55,19 +64,18 @@ from infiltrator.shelf import (
     demo_shelf,
     drop,
     dropped_games,
-    fill_demo_shelf,
     fill_shelf,
     rotate,
     settle_emulators,
 )
-from infiltrator.sieve import SieveReport, rebuild_library, run_sieve
+from infiltrator.sieve import SieveReport, run_sieve
 from infiltrator.sizes import Spend, TooBig, bios_paid_for, human, shelf_ledger
-from infiltrator.standins import families_titled, standins
 from infiltrator.tv import (
     preflight,
     publish_tv,
     romm_configured,
     shown_emulators,
+    sync_tv,
     tell_romm,
 )
 
@@ -99,6 +107,10 @@ Days = Annotated[
     int | None,
     typer.Option("--days", min=1, help="With --new: look back this many days instead of one."),
 ]
+EmulatorOption = Annotated[
+    str | None,
+    typer.Option(help=f"Run the game on this emulator from now on: {', '.join(IS_BIOS)}."),
+]
 
 
 def _settings() -> Settings:
@@ -112,17 +124,6 @@ def _library_ready(settings: Settings) -> None:
 
 def _db(settings: Settings) -> sqlite3.Connection:
     return connect(settings.db_path)
-
-
-def _wanted(dats: Mapping[str, Dat], conn: sqlite3.Connection) -> Wanted:
-    """What to build: every MAME 2003-Plus set, and the FBNeo sets of games chosen for it."""
-    return wanted_for(dats, families_on(conn, FBNEO))
-
-
-def _sync(settings: Settings, dats: Mapping[str, Dat], conn: sqlite3.Connection) -> int:
-    # The metadata files are keyed by MAME names, replayed from MAME 0.78's: MAME's DAT only.
-    meta = load_metadata(settings.metadata_dir, dats[DEFAULT_EMULATOR])
-    return sync_games(conn, settings.library_dir, dats, meta)
 
 
 def _give_up(err: Exception, verbose: bool, code: int = 1) -> typer.Exit:
@@ -143,35 +144,10 @@ def _or_try_again_later(verbose: bool) -> Iterator[None]:
         raise _give_up(err, verbose) from err
 
 
-def _sync_tv(settings: Settings, dats: Mapping[str, Dat], conn: sqlite3.Connection) -> None:
-    """Fill the TV shelf's empty slots, publish it, and tell RomM anything it missed.
-
-    Every sieve runs this, new games or not, so a publish or a RomM call that
-    failed last time is retried until the TV matches the shelf.
-    """
-    persona = tv_persona(conn)
-    if persona is None:
-        return
-    _top_up(settings, conn, load_persona(conn, persona))
-    publish_tv(settings, dats, conn)
-    tell_romm(settings, conn)
-
-
-def _top_up(settings: Settings, conn: sqlite3.Connection, who: Persona) -> None:
-    """Settle the TV shelf's emulators, then fill its empty slots.
-
-    During a demo, only games new since it began may fill a slot.
-    """
-    shown = shown_emulators(settings)
-    settle_emulators(conn, who, shown, budget=settings.budget)
-    since = demo_since(conn)
-    if since is None:
-        fill_shelf(conn, who, settings.shelf_size, emulators=shown, budget=settings.budget)
-    else:
-        arrived = arrived_keys_since(conn, shown, since)
-        fill_demo_shelf(
-            conn, who, settings.shelf_size, arrived, emulators=shown, budget=settings.budget
-        )
+def _shrug_tv(err: Exception, verbose: bool) -> None:
+    typer.echo("The TV will catch up shortly.")
+    if verbose:
+        typer.echo(f"  ({type(err).__name__}: {err})")
 
 
 def _tell_romm_or_shrug(settings: Settings, conn: sqlite3.Connection, verbose: bool) -> None:
@@ -179,9 +155,15 @@ def _tell_romm_or_shrug(settings: Settings, conn: sqlite3.Connection, verbose: b
     try:
         tell_romm(settings, conn)
     except Exception as err:
-        typer.echo("The TV will catch up shortly.")
-        if verbose:
-            typer.echo(f"  ({type(err).__name__}: {err})")
+        _shrug_tv(err, verbose)
+
+
+def _sync_tv_or_shrug(config: Settings, conn: sqlite3.Connection, verbose: bool) -> None:
+    try:
+        _library_ready(config)
+        sync_tv(config, load_dats(config), conn)
+    except Exception as err:
+        _shrug_tv(err, verbose)
 
 
 def _new_titles(dat: Dat, set_names: list[str]) -> dict[str, list[str]]:
@@ -253,9 +235,9 @@ def sieve(verbose: Verbose = False) -> None:
         report = run_sieve(
             settings,
             dats,
-            wanted=_wanted(dats, conn),
+            wanted=wanted_sets(dats, conn),
             settle_seconds=SETTLE_SECONDS,
-            on_library_changed=lambda: _sync(settings, dats, conn),
+            on_library_changed=lambda: sync_library(settings, dats, conn),
         )
     except DropFolderBusy as err:
         raise _give_up(err, verbose, BUSY_EXIT) from err
@@ -263,7 +245,7 @@ def sieve(verbose: Verbose = False) -> None:
         raise _give_up(err, verbose) from err
     _echo_sieved(dats, report, verbose)
     with _or_try_again_later(verbose):
-        _sync_tv(settings, dats, conn)
+        sync_tv(settings, dats, conn)
 
 
 @app.command()
@@ -271,7 +253,7 @@ def rescan() -> None:
     """Rebuild the game list from the library."""
     settings = _settings()
     _library_ready(settings)
-    count = _sync(settings, load_dats(settings), _db(settings))
+    count = sync_library(settings, load_dats(settings), _db(settings))
     typer.echo(f"{count} games in the library.")
 
 
@@ -652,15 +634,9 @@ def shelf_rotate(
     _tell_romm_or_shrug(settings, conn, verbose=verbose)
 
 
-def _titles(conn: sqlite3.Connection) -> dict[str, str]:
-    """Set → title, every emulator's, keyed as `set_label` names a set."""
-    rows = conn.execute("SELECT emulator, set_name, title FROM games")
-    return {set_label(r["emulator"], r["set_name"]): r["title"] for r in rows}
-
-
 def _echo_moves(conn: sqlite3.Connection, out: list[str], incoming: list[str]) -> None:
     """One line per game that left or arrived, by title."""
-    titles = _titles(conn)
+    titles = label_titles(conn)
     for name in out:
         typer.echo(f"Out: {titles.get(name, name)}")
     for name in incoming:
@@ -708,50 +684,11 @@ def shelf_add(persona: str, title: str, verbose: Verbose = False) -> None:
         typer.echo(str(err))
         raise typer.Exit(1) from err
     except typer.Exit:
-        _echo_awaited_bios(settings, conn, title)
+        for note in awaited_bios_notes(settings, conn, title):
+            typer.echo(note)
         raise
     _echo_moves(conn, out, incoming)
     _tell_romm_or_shrug(settings, conn, verbose=verbose)
-
-
-def _set_for_title(conn: sqlite3.Connection, game_title: str) -> str | None:
-    """The MAME 2003-Plus set a person means by this title: shelved, then parent, then name."""
-    rows = conn.execute(
-        "SELECT g.set_name, g.parent, EXISTS(SELECT 1 FROM shelf s "
-        "WHERE s.emulator = g.emulator AND s.set_name = g.set_name) AS shelved "
-        "FROM games g WHERE g.emulator = ? AND g.title = ? COLLATE NOCASE",
-        (DEFAULT_EMULATOR, game_title),
-    ).fetchall()
-    if not rows:
-        return None
-    best = min(rows, key=lambda r: (not r["shelved"], r["parent"] is not None, r["set_name"]))
-    return best["set_name"]
-
-
-def _choosable_for_title(conn: sqlite3.Connection, game_title: str) -> Key | None:
-    """The choosable set a person means by this title (MAME, or a chosen FBNeo-only game)."""
-    wanted = game_title.casefold()
-    rows = [
-        r
-        for r in conn.execute(CHOOSABLE, {"mame": DEFAULT_EMULATOR}).fetchall()
-        if (r["title"] or "").casefold() == wanted
-    ]
-    if not rows:
-        return None
-    shelved = {
-        (r["emulator"], r["set_name"])
-        for r in conn.execute("SELECT emulator, set_name FROM shelf").fetchall()
-    }
-    best = min(
-        rows,
-        key=lambda r: (
-            (r["emulator"], r["set_name"]) not in shelved,
-            r["emulator"] != DEFAULT_EMULATOR,
-            r["parent"] is not None,
-            r["set_name"],
-        ),
-    )
-    return (best["emulator"], best["set_name"])
 
 
 @issue_app.command("log")
@@ -761,7 +698,7 @@ def issue_log(
     note: Annotated[str, typer.Option(help="What happened.")],
 ) -> None:
     conn = _db(_settings())
-    found = _choosable_for_title(conn, game)
+    found = choosable_for_title(conn, game)
     if found is None:
         typer.echo(f"Couldn't find {game}.")
         raise typer.Exit(1)
@@ -791,12 +728,11 @@ def issue_list(
     conn = _db(_settings())
     key = None
     if game is not None:
-        key = _choosable_for_title(conn, game)
+        key = choosable_for_title(conn, game)
         if key is None:
             typer.echo(f"Couldn't find {game}.")
             raise typer.Exit(1)
-    rows = conn.execute("SELECT emulator, set_name, title FROM games")
-    titles = {(r["emulator"], r["set_name"]): r["title"] for r in rows}
+    titles = set_titles(conn)
     for row in list_issues(conn, include_resolved=include_resolved, device=device, key=key):
         name = titles.get((row["emulator"], row["set_name"]), row["set_name"])
         extra = f" [{row['set_name']}]" if verbose else ""
@@ -807,46 +743,23 @@ def issue_list(
         )
 
 
-def _emulator_refusal(settings: Settings, emulator: str) -> str | None:
-    """Why a game can't be put on this emulator here; None when it can."""
-    if emulator not in IS_BIOS:
-        return f"No emulator called {emulator}. Try: {', '.join(IS_BIOS)}"
-    if emulator == FBNEO and settings.fbneo_dat_path is None:
-        return "FBNeo isn't set up here."
-    return None
-
-
-def _family_of(conn: sqlite3.Connection, set_name: str) -> str:
-    """The game a MAME 2003-Plus set is a version of."""
-    row = conn.execute(
-        "SELECT family FROM games WHERE emulator = ? AND set_name = ?",
-        (DEFAULT_EMULATOR, set_name),
-    ).fetchone()
-    return row["family"]
-
-
-EmulatorOption = Annotated[
-    str | None,
-    typer.Option(help=f"Run the game on this emulator from now on: {', '.join(IS_BIOS)}."),
-]
-
-
 @tune_app.command("set")
 def tune_set(
     game: str,
     device: Annotated[str, typer.Option(help="Which TV or box.")],
     settings: Annotated[str, typer.Option(help="The remap or settings that fixed it.")],
     emulator: EmulatorOption = None,
+    verbose: Verbose = False,
 ) -> None:
     """A tuned game counts as playable on that pad, whatever MAME lists its control as."""
     config = _settings()
     conn = _db(config)
-    refusal = None if emulator is None else _emulator_refusal(config, emulator)
+    refusal = None if emulator is None else emulator_refusal(config, emulator)
     if refusal is not None:
         typer.echo(refusal)
         raise typer.Exit(1)
-    set_name = _set_for_title(conn, game)
-    family = _family_of(conn, set_name) if set_name else _family_held_for(config, game, emulator)
+    set_name = set_for_title(conn, game)
+    family = family_of(conn, set_name) if set_name else family_held_for(config, game, emulator)
     if family is None:
         typer.echo(f"Couldn't find {game}.")
         raise typer.Exit(1)
@@ -856,95 +769,34 @@ def tune_set(
         return
     choose_emulator(conn, family, emulator)
     typer.echo("Saved.")
-    _follow_choice(config, conn, family, emulator)
-
-
-def _tuning_entries(
-    conn: sqlite3.Connection,
-) -> list[tuple[str, str, str | None, str | None, str | None]]:
-    """(title, set_name, chosen_emulator, device, settings) for every tuned or switched game."""
-    by_set = {
-        (r["emulator"], r["set_name"]): (r["family"], r["title"])
-        for r in conn.execute("SELECT emulator, set_name, family, title FROM games")
-    }
-    by_family = family_titles(conn)
-    choices = emulator_choices(conn)
-    entries: list[tuple[str, str, str | None, str | None, str | None]] = []
-    seen_families: set[str] = set()
-    for row in list_tuning(conn):
-        info = by_set.get((row["emulator"], row["set_name"]))
-        family = info[0] if info else row["set_name"]
-        name = (info[1] if info and info[1] else None) or by_family.get(family) or row["set_name"]
-        seen_families.add(family)
-        entries.append((name, row["set_name"], choices.get(family), row["device"], row["settings"]))
-    for family, chosen in choices.items():
-        if family not in seen_families:
-            entries.append((by_family.get(family, family), family, chosen, None, None))
-    return sorted(entries, key=lambda e: (e[0].casefold(), e[3] or "", e[1]))
+    try:
+        note = follow_choice(config, conn, family, emulator, settle_seconds=SETTLE_SECONDS)
+    except DropFolderBusy as err:
+        typer.echo(f"Not on {emulator} yet: the drop folder is busy; the next sieve will build it.")
+        if verbose:
+            typer.echo(f"  ({type(err).__name__}: {err})")
+        raise typer.Exit(BUSY_EXIT) from err
+    except Exception as err:
+        _shrug_tv(err, verbose)
+        return
+    if note is not None:
+        typer.echo(note)
 
 
 @tune_app.command("list")
 def tune_list(verbose: Verbose = False) -> None:
     """List tuned games and games switched to another emulator."""
-    entries = _tuning_entries(_db(_settings()))
+    entries = tuning_entries(_db(_settings()))
     if not entries:
         typer.echo("No tuned games.")
         return
-    for name, set_name, chosen, device, settings in entries:
-        extra = f" [{set_name}]" if verbose else ""
-        emu = f" ({chosen})" if chosen else ""
-        if device is not None:
-            typer.echo(f"{name}{extra}{emu} on {device}: {settings}")
+    for entry in entries:
+        extra = f" [{entry.set_name}]" if verbose else ""
+        emu = f" ({entry.emulator})" if entry.emulator else ""
+        if entry.device is not None:
+            typer.echo(f"{entry.title}{extra}{emu} on {entry.device}: {entry.settings}")
         else:
-            typer.echo(f"{name}{extra}{emu}")
-
-
-def _match_tuned(
-    conn: sqlite3.Connection, names: set[str], families: set[str]
-) -> tuple[list[Key], set[str]]:
-    names_cf = {n.casefold() for n in names}
-    families_cf = {f.casefold() for f in families}
-    tuning_keys = sorted(
-        {
-            (r["emulator"], r["set_name"])
-            for r in list_tuning(conn)
-            if r["set_name"].casefold() in names_cf
-        }
-    )
-    matched_families = {f for f in emulator_choices(conn) if f.casefold() in families_cf}
-    return tuning_keys, matched_families
-
-
-def _tuned_targets(
-    config: Settings, conn: sqlite3.Connection, game: str
-) -> tuple[list[Key], set[str]]:
-    """Find saved control_tuning keys and game_emulators families for a title or set name."""
-    rows = conn.execute(
-        "SELECT set_name, family FROM games "
-        "WHERE title = ? COLLATE NOCASE OR set_name = ? COLLATE NOCASE "
-        "OR family = ? COLLATE NOCASE",
-        (game, game, game),
-    ).fetchall()
-    families = {r["family"] for r in rows} | {game}
-    names = {r["set_name"] for r in rows} | families
-    tuning_keys, matched_families = _match_tuned(conn, names, families)
-    if tuning_keys or matched_families:
-        return tuning_keys, matched_families
-    try:
-        dat_families = families_titled(load_dats(config)[DEFAULT_EMULATOR], game)
-    except Exception:
-        return [], set()
-    return _match_tuned(conn, dat_families, dat_families)
-
-
-def _sync_tv_or_shrug(config: Settings, conn: sqlite3.Connection, verbose: bool) -> None:
-    try:
-        _library_ready(config)
-        _sync_tv(config, load_dats(config), conn)
-    except Exception as err:
-        typer.echo("The TV will catch up shortly.")
-        if verbose:
-            typer.echo(f"  ({type(err).__name__}: {err})")
+            typer.echo(f"{entry.title}{extra}{emu}")
 
 
 @tune_app.command("rm")
@@ -956,7 +808,7 @@ def tune_rm(
     """Remove saved control tuning (and emulator choice, unless --device is given)."""
     config = _settings()
     conn = _db(config)
-    tuning_keys, families = _tuned_targets(config, conn, game)
+    tuning_keys, families = tuned_targets(config, conn, game)
     removed_tuning = sum(delete_tuning(conn, emu, s, device=device) for emu, s in tuning_keys)
     if device is not None:
         if removed_tuning == 0:
@@ -971,109 +823,3 @@ def tune_rm(
     typer.echo("Removed.")
     if removed_emulator and tv_persona(conn) is not None:
         _sync_tv_or_shrug(config, conn, verbose)
-
-
-def _family_held_for(settings: Settings, game_title: str, emulator: str | None) -> str | None:
-    """The game so titled that only another emulator's set list can make a set of.
-
-    For a game with no MAME 2003-Plus set in the library: the files on hand may still suit the
-    emulator being chosen. It is named by its MAME title, and must have a stand-in there.
-    """
-    if emulator in (None, DEFAULT_EMULATOR):
-        return None
-    dats = load_dats(settings)
-    mame = dats[DEFAULT_EMULATOR]
-    families = families_titled(mame, game_title)
-    return min(standins(mame, dats[emulator], families), default=None)
-
-
-def _awaited_bios(
-    settings: Settings, dats: Mapping[str, Dat], family: str, emulator: str
-) -> list[str]:
-    """The BIOS sets this game's sets on an emulator need and the library does not hold."""
-    if emulator == DEFAULT_EMULATOR or emulator not in dats:
-        return []
-    dat, folder = dats[emulator], emulator_dir(settings.library_dir, emulator)
-    names = standins(dats[DEFAULT_EMULATOR], dat, [family]).get(family, ())
-    waiting = [dat.games[n] for n in names if not bios_ready(dat.games[n], dat, folder)]
-    return sorted({dat.bios_of(g).name for g in waiting})
-
-
-def _bios_note(emulator: str, bios: list[str]) -> str:
-    files = ", ".join(f"{name}.zip" for name in bios)
-    return f"needs a BIOS for {emulator}: put {files} in the drop folder."
-
-
-def _echo_awaited_bios(settings: Settings, conn: sqlite3.Connection, game_title: str) -> None:
-    """After a refusal: if the game so titled is only waiting for a BIOS, say which."""
-    try:
-        dats = load_dats(settings)
-        families = families_titled(dats[DEFAULT_EMULATOR], game_title)
-        chosen = conn.execute("SELECT family, emulator FROM game_emulators").fetchall()
-        for row in (r for r in chosen if r["family"] in families):
-            bios = _awaited_bios(settings, dats, row["family"], row["emulator"])
-            if bios:
-                typer.echo(f"{game_title} {_bios_note(row['emulator'], bios)}")
-    except Exception:
-        return  # the refusal has been said; a note that can't be worked out adds nothing
-
-
-def _build_choices(settings: Settings, conn: sqlite3.Connection) -> None:
-    """What a sieve with an empty drop folder would do: build, catalogue, then show the TV.
-
-    The chosen games' FBNeo sets are made from chips the library holds already, so nobody
-    has to wait for the sieve timer to see a choice take effect.
-    """
-    _library_ready(settings)
-    dats = load_dats(settings)
-    if FBNEO in dats:
-        rebuild_library(settings, dats, {FBNEO: _wanted(dats, conn)[FBNEO]})
-    _sync(settings, dats, conn)
-    _sync_tv(settings, dats, conn)
-
-
-def _on_emulator(conn: sqlite3.Connection, family: str, emulator: str) -> bool:
-    row = conn.execute(
-        "SELECT 1 FROM games WHERE emulator = ? AND family = ? AND is_bios = 0",
-        (emulator, family),
-    ).fetchone()
-    return row is not None
-
-
-def _sieve_choices(settings: Settings, conn: sqlite3.Connection) -> None:
-    """A sieve now, for a chosen game whose chips are still in the drop folder."""
-    dats = load_dats(settings)
-    run_sieve(
-        settings,
-        dats,
-        wanted=_wanted(dats, conn),
-        settle_seconds=SETTLE_SECONDS,
-        on_library_changed=lambda: _sync(settings, dats, conn),
-    )
-    _sync_tv(settings, dats, conn)
-
-
-def _not_yet(settings: Settings, family: str, emulator: str) -> str:
-    bios = _awaited_bios(settings, load_dats(settings), family, emulator)
-    if bios:
-        return f"Not on {emulator} yet: it {_bios_note(emulator, bios)}"
-    return f"Not on {emulator} yet: the next sieve builds it once its chips are in."
-
-
-def _follow_choice(
-    settings: Settings, conn: sqlite3.Connection, family: str, emulator: str
-) -> None:
-    """Make the choice real now; if that fails, the sieve timer will.
-
-    From the library's own chips first. A game the library has no set of at all has its chips
-    in the drop folder still, so that takes a sieve.
-    """
-    try:
-        _build_choices(settings, conn)
-        if not _on_emulator(conn, family, emulator):
-            _sieve_choices(settings, conn)
-    except Exception:
-        typer.echo("The TV will catch up shortly.")
-        return
-    if not _on_emulator(conn, family, emulator):
-        typer.echo(_not_yet(settings, family, emulator))

@@ -1299,3 +1299,58 @@ def test_issue_resolve_filters_and_shelf_warning(home):
         "Alpha Blaster",
         "Delta (open issue)",
     ]
+
+
+def test_tune_set_does_not_swallow_drop_folder_busy(fbneo_only_tv):
+    mame_tv, fbneo_folder, held = fbneo_only_tv
+    busy = held.parent / "other.zip.!qB"
+    busy.write_bytes(b"downloading")
+
+    result = tune("Alpha Blaster", "--emulator", "fbneo")
+    assert "The TV will catch up shortly." not in result.output
+    assert result.exit_code == cli.BUSY_EXIT
+    assert result.output.splitlines() == [
+        "Saved.",
+        "Not on fbneo yet: the drop folder is busy; the next sieve will build it.",
+    ]
+    assert choices() == [("alpha", "fbneo")]
+    assert held.exists() and busy.exists()
+    assert on_tv(fbneo_folder) == [] and on_tv(mame_tv) == ["delta"]
+
+    busy.unlink()
+    assert run("sieve").exit_code == 0
+    assert on_tv(fbneo_folder) == ["alpha"] and not held.exists()
+
+
+def test_tune_set_verbose_shows_drop_folder_busy_reason(fbneo_only_tv):
+    _mame_tv, _fbneo_folder, held = fbneo_only_tv
+    (held.parent / "other.zip.!qB").write_bytes(b"downloading")
+
+    result = tune("Alpha Blaster", "--emulator", "fbneo", "-v")
+    assert result.exit_code == cli.BUSY_EXIT
+    assert "DropFolderBusy" in result.output and "other.zip.!qB" in result.output
+
+
+def test_tune_set_from_library_ignores_busy_drop_folder(fbneo_tv):
+    mame_tv, fbneo_folder = fbneo_tv
+    busy = fbneo_folder.parents[1] / "drop" / "other.zip.!qB"
+    busy.write_bytes(b"downloading")
+
+    result = tune("Alpha Blaster", "--emulator", "fbneo")
+    assert result.exit_code == 0, result.output
+    assert result.output == "Saved.\n"
+    assert on_tv(mame_tv) == ["delta"] and on_tv(fbneo_folder) == ["alphaua"]
+    assert busy.exists()
+
+
+def test_tune_set_verbose_shows_tv_sync_error(fbneo_tv, monkeypatch):
+    class Down:
+        def refresh_platform(self, slug):
+            raise OSError("RomM is down")
+
+    monkeypatch.setattr("infiltrator.tv.romm_client", lambda settings: Down())
+    result = tune("Alpha Blaster", "--emulator", "fbneo", "-v")
+    assert result.exit_code == 0, result.output
+    assert "Saved." in result.output
+    assert "The TV will catch up shortly." in result.output
+    assert "OSError: RomM is down" in result.output
