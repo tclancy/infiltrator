@@ -184,6 +184,8 @@ def library(tmp_path, synthetic_dat, disagreeing_fbneo_dat):
     add_game(conn, "betafb", emulator=FBNEO, family="beta")
     add_game(conn, "fbonly", emulator=FBNEO)
     add_game(conn, "biosx", emulator=FBNEO, is_bios=1)
+    choose_emulator(conn, "beta", FBNEO)
+    choose_emulator(conn, "fbonly", FBNEO)
     save_persona(conn, Persona("tom", language=None))
     with conn:
         conn.executemany(
@@ -219,16 +221,46 @@ def test_every_verified_set_is_published_bios_sets_to_the_bios_folders(library):
 def test_a_game_chosen_for_fbneo_is_published_without_its_mame_sets(library):
     """Heavy Barrel on the TV, 2026-11-25: the FBNeo set and both MAME sets were all in RomM."""
     settings, conn, folders = library
+    choose_emulator(conn, "beta", DEFAULT_EMULATOR)
     for name in ("beta", "betaw"):
         make_zip(settings.library_dir / DEFAULT_EMULATOR / f"{name}.zip", chips_for("beta"))
         add_game(conn, name, family="beta")
     publish_tv(settings, conn)
     assert contents(folders["roms-mame"]) == ["alpha.zip", "beta.zip", "betaw.zip", "delta.zip"]
+    assert contents(folders["roms-fbneo"]) == ["fbonly.zip"]
     choose_emulator(conn, "beta", FBNEO)
     result = publish_tv(settings, conn)
+    assert result.added == ["betafb"]
     assert result.removed == ["beta", "betaw"]
     assert contents(folders["roms-mame"]) == ["alpha.zip", "delta.zip"]
     assert contents(folders["roms-fbneo"]) == ["betafb.zip", "fbonly.zip"]
+
+
+def test_switching_a_game_back_to_mame_unlinks_its_fbneo_set(library):
+    settings, conn, folders = library
+    make_zip(settings.library_dir / DEFAULT_EMULATOR / "beta.zip", chips_for("beta"))
+    add_game(conn, "beta", family="beta")
+    publish_tv(settings, conn)
+    assert contents(folders["roms-mame"]) == ["alpha.zip", "delta.zip"]
+    assert contents(folders["roms-fbneo"]) == ["betafb.zip", "fbonly.zip"]
+    choose_emulator(conn, "beta", DEFAULT_EMULATOR)
+    result = publish_tv(settings, conn)
+    assert result.added == ["beta"]
+    assert result.removed == ["betafb"]
+    assert contents(folders["roms-mame"]) == ["alpha.zip", "beta.zip", "delta.zip"]
+    assert contents(folders["roms-fbneo"]) == ["fbonly.zip"]
+    assert (settings.library_dir / FBNEO / "betafb.zip").exists()
+
+
+def test_removing_choice_of_fbneo_only_game_unlinks_its_fbneo_set(library):
+    settings, conn, folders = library
+    publish_tv(settings, conn)
+    assert contents(folders["roms-fbneo"]) == ["betafb.zip", "fbonly.zip"]
+    choose_emulator(conn, "fbonly", DEFAULT_EMULATOR)
+    result = publish_tv(settings, conn)
+    assert result.removed == ["fbonly"]
+    assert contents(folders["roms-fbneo"]) == ["betafb.zip"]
+    assert (settings.library_dir / FBNEO / "fbonly.zip").exists()
 
 
 def test_a_game_chosen_for_fbneo_keeps_its_mame_sets_until_fbneo_has_folders(library):
@@ -390,9 +422,10 @@ def test_romm_is_never_asked_to_purge_missing_roms(library):
 
 def test_an_fbneo_set_is_found_on_fbneos_platform_not_as_mames_namesake(library):
     settings, conn, folders = library
-    # MAME 2003-Plus alpha and FBNeo alpha: one name, two different sets.
+    # MAME 2003-Plus alpha and FBNeo alpha: one name, two different games.
     make_zip(settings.library_dir / FBNEO / "alpha.zip", fbneo_chips_for("alpha"))
-    add_game(conn, "alpha", emulator=FBNEO)
+    add_game(conn, "alpha", emulator=FBNEO, family="gamma")
+    choose_emulator(conn, "gamma", FBNEO)
     shelve_only(conn, (FBNEO, "alpha"), (FBNEO, "betafb"))
     fake = fake_romm(folders)
     sync(settings, conn, fake)

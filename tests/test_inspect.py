@@ -674,7 +674,7 @@ def test_tune_rm_of_fbneo_game_switches_tv_back_to_mame(fbneo_tv):
     assert result.exit_code == 0, result.output
     assert result.output == "Removed.\n"
     assert choices() == [] and tunings() == []
-    assert on_tv(mame_tv) == ["alpha", "delta"]
+    assert on_tv(mame_tv) == ["alpha", "delta"] and on_tv(fbneo_folder) == []
     assert tv_shelf(fake) == [("arcade", "alpha"), ("arcade", "delta")]
 
 
@@ -688,7 +688,8 @@ def test_tune_rm_of_fbneo_only_game_removes_it_from_tv_without_touching_drop(fbn
     result = run("tune", "rm", "Alpha Blaster")
     assert result.exit_code == 0, result.output
     assert result.output == "Removed.\n"
-    assert tv_shelf(fake) == [("arcade", "delta")] and on_tv(mame_tv) == ["delta"]
+    assert on_tv(fbneo_folder) == [] and on_tv(mame_tv) == ["delta"]
+    assert tv_shelf(fake) == [("arcade", "delta")]
     assert run("shelf", "show", "tom").output.splitlines() == ["Delta"]
     assert left_in_drop.exists()  # drop folder untouched
 

@@ -6,7 +6,7 @@ TV persona's shelf is a RomM collection. Nothing is ever purged from RomM.
 
 import json
 import sqlite3
-from collections.abc import Collection
+from collections.abc import Mapping
 from pathlib import Path
 
 from infiltrator.catalogue.games import library_sets
@@ -20,6 +20,7 @@ from infiltrator.catalogue.tv import (
 from infiltrator.config import Settings
 from infiltrator.dat import DEFAULT_EMULATOR, FBNEO
 from infiltrator.library import emulator_dir
+from infiltrator.names import Key
 from infiltrator.publish import PublishResult, Target, check_folders, locked, publish_all
 from infiltrator.romm import RommClient, RommError
 from infiltrator.shelf import current_shelf, stand_ins
@@ -51,12 +52,16 @@ def preflight(settings: Settings) -> None:
         check_folders(emulator_dir(settings.library_dir, emulator), *folders)
 
 
-def _shown_games(emulator: str, games: list[sqlite3.Row], stood_in: Collection[str]) -> list[str]:
-    """An emulator's sets RomM should list: a MAME 2003-Plus set is left out once its game is
-    shown as another emulator's set, so RomM has one emulator's copy of a game, not both."""
-    if emulator != DEFAULT_EMULATOR:
-        return [g["set_name"] for g in games]
-    return [g["set_name"] for g in games if g["family"] not in stood_in]
+def _chosen_for(stood_in: Mapping[str, Key], family: str) -> str:
+    """Which emulator RomM lists this game under: its stand-in's, or MAME 2003-Plus."""
+    chosen = stood_in.get(family)
+    return chosen[0] if chosen is not None else DEFAULT_EMULATOR
+
+
+def _shown_games(emulator: str, games: list[sqlite3.Row], stood_in: Mapping[str, Key]) -> list[str]:
+    """An emulator's sets RomM should list: only the games whose chosen emulator is this one,
+    so RomM has one emulator's copy of a game, not both."""
+    return [g["set_name"] for g in games if _chosen_for(stood_in, g["family"]) == emulator]
 
 
 def _library_targets(settings: Settings, conn: sqlite3.Connection) -> list[Target]:

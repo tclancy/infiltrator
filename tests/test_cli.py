@@ -889,10 +889,10 @@ def test_tuning_a_shelved_game_to_fbneo_switches_it_on_the_tv(fbneo_tv):
 
 
 def test_tuning_back_to_mame_puts_the_mame_set_back_on_the_tv(fbneo_tv):
-    mame_tv, _fbneo_tv_folder, fake = fbneo_tv
+    mame_tv, fbneo_tv_folder, fake = fbneo_tv
     tune("Alpha Blaster", "--emulator", "fbneo")
     assert tune("Alpha Blaster", "--emulator", DEFAULT_EMULATOR).exit_code == 0
-    assert on_tv(mame_tv) == ["alpha", "delta"]
+    assert on_tv(mame_tv) == ["alpha", "delta"] and on_tv(fbneo_tv_folder) == []
     assert tv_shelf(fake) == [("arcade", "alpha"), ("arcade", "delta")]
 
 
