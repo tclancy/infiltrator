@@ -18,7 +18,15 @@ from infiltrator.catalogue.a11y import (
     set_a11y_tag,
 )
 from infiltrator.config import load_settings
-from infiltrator.personas import Persona, eligible, load_persona, save_persona
+from infiltrator.personas import (
+    GAMEPAD,
+    LIGHT_GUN,
+    SPINNERS,
+    Persona,
+    eligible,
+    load_persona,
+    save_persona,
+)
 
 runner = CliRunner()
 
@@ -139,7 +147,49 @@ def test_persona_a11y_tags_round_trip_and_backward_compat(tmp_path):
                 '"controls": ["joy4way"], "one_handed": false}',
             ),
         )
-    assert load_persona(conn, "legacy").a11y_tags == frozenset()
+    legacy = load_persona(conn, "legacy")
+    assert legacy.a11y_tags == frozenset()
+    assert legacy.controls == frozenset({"joy4way"})
+
+
+def test_legacy_gamepad_personas_normalize_to_include_only_buttons(tmp_path):
+    import json
+
+    conn = connect(tmp_path / "c.db")
+    legacy_gamepad = sorted(GAMEPAD - {"only_buttons"})
+    cases = {
+        "pad": (legacy_gamepad, GAMEPAD),
+        "pad_spinners": (sorted(set(legacy_gamepad) | SPINNERS), GAMEPAD | SPINNERS),
+        "pad_all": (
+            sorted(set(legacy_gamepad) | SPINNERS | LIGHT_GUN),
+            GAMEPAD | SPINNERS | LIGHT_GUN,
+        ),
+        "spinners_only": (sorted(SPINNERS), SPINNERS),
+    }
+    with conn:
+        for name, (saved_controls, _expected) in cases.items():
+            conn.execute(
+                "INSERT INTO personas (name, data) VALUES (?, ?)",
+                (
+                    name,
+                    json.dumps(
+                        {
+                            "language": "English",
+                            "mature_ok": True,
+                            "players": "any",
+                            "controls": saved_controls,
+                            "one_handed": False,
+                        }
+                    ),
+                ),
+            )
+
+    for name, (_saved_controls, expected) in cases.items():
+        assert load_persona(conn, name).controls == expected
+
+    add_game(conn, "quiz", control="only_buttons", buttons=4, a11y_one_button=0, a11y_stick_only=0)
+    assert names(eligible(conn, load_persona(conn, "pad"))) == ["quiz"]
+    assert names(eligible(conn, load_persona(conn, "spinners_only"))) == []
 
 
 def test_a11y_tags_survive_game_deletion_and_can_be_deleted(tmp_path):
@@ -241,3 +291,69 @@ def test_cli_a11y_commands_and_persona_edit(cli_home):
     rm = run("a11y", "rm", "Delta", "--tag", "one_handed")
     assert rm.exit_code == 0, rm.output
     assert "Delta" not in run("a11y", "list").output
+
+
+def test_cli_legacy_gamepad_persona_show_edit_and_button_only(cli_home):
+    import json
+
+    conn = connect(load_settings().db_path)
+    legacy_gamepad = sorted(GAMEPAD - {"only_buttons"})
+    with conn:
+        conn.execute(
+            "INSERT INTO personas (name, data) VALUES (?, ?)",
+            (
+                "oldtom",
+                json.dumps(
+                    {
+                        "language": "English",
+                        "mature_ok": True,
+                        "players": "any",
+                        "controls": legacy_gamepad,
+                        "one_handed": False,
+                    }
+                ),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO personas (name, data) VALUES (?, ?)",
+            (
+                "oldspin",
+                json.dumps(
+                    {
+                        "language": "English",
+                        "mature_ok": True,
+                        "players": "any",
+                        "controls": sorted(set(legacy_gamepad) | SPINNERS),
+                        "one_handed": False,
+                    }
+                ),
+            ),
+        )
+    add_game(
+        conn,
+        "quiz",
+        title="Quiz Show",
+        control="only_buttons",
+        buttons=4,
+        a11y_one_button=0,
+        a11y_stick_only=0,
+    )
+
+    # persona show displays friendly names instead of raw DAT control names
+    assert "Controls: gamepad\n" in run("persona", "show", "oldtom").output
+    assert "Controls: gamepad, spinners\n" in run("persona", "show", "oldspin").output
+
+    # Interactive persona edit keeping defaults upgrades saved controls in personas.data
+    inter = run("persona", "edit", "oldtom", input="\n\n\n\n\n\n")
+    assert inter.exit_code == 0, inter.output
+    raw = json.loads(
+        conn.execute("SELECT data FROM personas WHERE name = 'oldtom'").fetchone()["data"]
+    )
+    assert "only_buttons" in raw["controls"]
+
+    # Enabling --a11y button_only on a pre-existing gamepad persona shelves only_buttons games
+    edit = run("persona", "edit", "oldspin", "--a11y", "button_only")
+    assert edit.exit_code == 0, edit.output
+    built = run("shelf", "build", "oldspin")
+    assert built.exit_code == 0, built.output
+    assert built.output.splitlines() == ["Quiz Show"]

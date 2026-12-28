@@ -2,7 +2,7 @@
 
 import json
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from typing import Literal
 
@@ -11,9 +11,8 @@ from infiltrator.catalogue.tuning import tuned_sets
 from infiltrator.catalogue.tv import tv_persona
 from infiltrator.dat import DEFAULT_EMULATOR
 
-GAMEPAD = frozenset(
-    {"joy4way", "joy8way", "doublejoy4way", "doublejoy8way", "stick", "only_buttons"}
-)
+_LEGACY_GAMEPAD = frozenset({"joy4way", "joy8way", "doublejoy4way", "doublejoy8way", "stick"})
+GAMEPAD = _LEGACY_GAMEPAD | {"only_buttons"}
 SPINNERS = frozenset({"dial", "trackball", "paddle"})
 LIGHT_GUN = frozenset({"lightgun"})
 
@@ -56,12 +55,18 @@ def save_persona(conn: sqlite3.Connection, p: Persona) -> None:
         )
 
 
+def _normalize_controls(controls: Iterable[str]) -> frozenset[str]:
+    """Upgrade pre-existing gamepad control sets saved before `only_buttons` was added."""
+    found = frozenset(controls)
+    return found | GAMEPAD if found >= _LEGACY_GAMEPAD else found
+
+
 def load_persona(conn: sqlite3.Connection, name: str) -> Persona:
     found = conn.execute("SELECT data FROM personas WHERE name = ?", (name,)).fetchone()
     if found is None:
         raise KeyError(name)
     data = json.loads(found["data"])
-    data["controls"] = frozenset(data["controls"])
+    data["controls"] = _normalize_controls(data["controls"])
     data["a11y_tags"] = frozenset(data.get("a11y_tags", ()))
     titles = conn.execute(
         "SELECT title FROM must_haves WHERE persona = ? ORDER BY title", (name,)

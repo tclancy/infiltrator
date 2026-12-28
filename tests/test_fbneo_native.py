@@ -264,3 +264,81 @@ def test_fbneo_only_game_missing_bios_names_the_bios(tmp_path, synthetic_dat, mo
     rm = run("tune", "rm", "FBNeo Exclusive With BIOS")
     assert rm.exit_code == 0, rm.output
     assert connect(load_settings().db_path).execute("SELECT * FROM game_emulators").fetchall() == []
+
+
+def test_tune_rm_on_colliding_fbneo_only_game_keeps_mame_tuning(
+    tmp_path, synthetic_dat, monkeypatch
+):
+    fbneo_games = [
+        ("delta", {"description": "Delta Striker (FBNeo)"}, [("fb.rom", "fb1", {})], ""),
+    ]
+    fb_dat = tmp_path / "fb.dat"
+    fb_dat.write_text(fbneo_dat_xml(fbneo_games))
+    drop = tmp_path / "drop"
+    drop.mkdir()
+    meta = tmp_path / "meta"
+    meta.mkdir()
+    (meta / "languages.ini").write_text("[English]\ndelta\n")
+    for key, value in {
+        "INFILTRATOR_DROP_DIR": str(drop),
+        "INFILTRATOR_LIBRARY_DIR": str(tmp_path / "library"),
+        "INFILTRATOR_DB_PATH": str(tmp_path / "c.db"),
+        "INFILTRATOR_DAT_PATH": str(synthetic_dat),
+        "INFILTRATOR_METADATA_DIR": str(meta),
+        "INFILTRATOR_FBNEO_DAT_PATH": str(fb_dat),
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr("infiltrator.config.DEFAULT_CONFIG", tmp_path / "none.toml")
+    monkeypatch.setattr(cli, "SETTLE_SECONDS", 0)
+    monkeypatch.setattr("infiltrator.tv.romm_client", lambda settings: None)
+
+    make_zip(drop / "delta.zip", chips_for("delta"))
+    assert run("sieve").exit_code == 0
+    make_zip(drop / "delta_fb.zip", {"fb.rom": label_bytes("fb1")})
+
+    assert (
+        run("tune", "set", "Delta", "--device", "sabrina", "--settings", "mame remap").exit_code
+        == 0
+    )
+    assert (
+        run(
+            "tune",
+            "set",
+            "Delta Striker",
+            "--device",
+            "sabrina",
+            "--settings",
+            "fbneo remap",
+            "--emulator",
+            "fbneo",
+        ).exit_code
+        == 0
+    )
+
+    # Removing Delta Striker (family 'fbneo:delta', set_name 'delta') leaves MAME's Delta intact.
+    rm_fb = run("tune", "rm", "Delta Striker")
+    assert rm_fb.exit_code == 0, rm_fb.output
+    listed = run("tune", "list", "-v").output
+    assert "Delta [delta] on sabrina: mame remap" in listed
+    assert "Delta Striker" not in listed
+
+    # Re-add Delta Striker and remove MAME's Delta: Delta Striker stays intact.
+    assert (
+        run(
+            "tune",
+            "set",
+            "Delta Striker",
+            "--device",
+            "sabrina",
+            "--settings",
+            "fbneo remap",
+            "--emulator",
+            "fbneo",
+        ).exit_code
+        == 0
+    )
+    rm_mame = run("tune", "rm", "Delta")
+    assert rm_mame.exit_code == 0, rm_mame.output
+    listed_after = run("tune", "list", "-v").output
+    assert "Delta Striker [fbneo:delta] (fbneo) on sabrina: fbneo remap" in listed_after
+    assert "Delta [delta]" not in listed_after

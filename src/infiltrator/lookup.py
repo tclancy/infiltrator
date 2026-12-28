@@ -139,13 +139,14 @@ def tuned_targets(
 ) -> tuple[list[Key], set[str]]:
     """Find saved control_tuning keys and game_emulators families for a title or set name."""
     rows = conn.execute(
-        "SELECT set_name, family FROM games "
-        "WHERE title = ? COLLATE NOCASE OR set_name = ? COLLATE NOCASE "
+        "SELECT emulator, set_name, family FROM games "
+        "WHERE title = ? COLLATE NOCASE "
+        "OR (emulator = ? AND set_name = ? COLLATE NOCASE) "
         "OR family = ? COLLATE NOCASE",
-        (game, game, game),
+        (game, DEFAULT_EMULATOR, game, game),
     ).fetchall()
     families = {r["family"] for r in rows} | {game}
-    names = {r["set_name"] for r in rows} | families
+    names = {r["set_name"] for r in rows if r["emulator"] == DEFAULT_EMULATOR} | families
     tuning_keys, matched_families = _match_tuned(conn, names, families)
     if tuning_keys or matched_families:
         return tuning_keys, matched_families
