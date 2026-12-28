@@ -20,6 +20,7 @@ OPTIONAL_PATH_KEYS = (
 )
 FOLDER_PAIRS = (("shelf_dir", "bios_dir"), ("fbneo_shelf_dir", "fbneo_bios_dir"))
 TOKEN_ENV = "INFILTRATOR_ROMM_TOKEN"  # a secret: the environment or romm_token_file, never the TOML
+DEFAULT_ROMM_COLLECTION = "On the shelf"
 SHELF_MIN, SHELF_MAX = 6, 12  # 10 until 2026-11-25: Tom wanted all 12 of his games on at once
 LIMIT_KEYS = ("max_game_mb", "shelf_budget_mb")  # how much of the TV a shelf may take
 
@@ -35,17 +36,16 @@ class Settings:
     # The TV has a few gigabytes for everything, so a shelf is bounded in bytes too (see `sizes`).
     max_game_mb: int = PER_GAME_MB  # no game larger than this goes on a shelf
     shelf_budget_mb: int = SHELF_MB  # nor may one shelf's sets total more than this
-    shelf_dir: Path | None = None  # RomM's roms/mame: MAME 2003-Plus's shelf games, nothing else
+    shelf_dir: Path | None = None  # RomM's roms/mame: MAME 2003-Plus's verified library
     bios_dir: Path | None = None  # RomM's bios/mame
     romm_url: str | None = None
     romm_token: str | None = None
     fbneo_dat_path: Path | None = None  # FBNeo's set list; FBNeo is off without it
     fbneo_optional_path: Path | None = None  # `scripts/fbneo_optional.py`'s output
-    fbneo_shelf_dir: Path | None = None  # RomM's roms/fbneo: FBNeo's shelf games, nothing else
+    fbneo_shelf_dir: Path | None = None  # RomM's roms/fbneo: FBNeo's verified library
     fbneo_bios_dir: Path | None = None  # RomM's bios/fbneo
-    # The RomM collection that holds the TV's shelf. Set, RomM's folders hold the whole library
-    # and the shelf is this collection; unset, the folders hold the shelf and nothing else.
-    romm_collection: str | None = None
+    # The RomM collection that holds the TV's shelf.
+    romm_collection: str = DEFAULT_ROMM_COLLECTION
 
     @property
     def budget(self) -> Budget:
@@ -131,10 +131,18 @@ def _check_fbneo(optional: dict[str, Path]) -> None:
             raise ValueError(f"{needs_it} needs fbneo_dat_path")
 
 
-def _romm_collection(merged: dict, url: str | None, token: str | None) -> str | None:
-    """The collection's name; a collection lives in RomM, so it needs RomM's address and a token."""
-    name = str(merged.get("romm_collection") or "").strip() or None
-    if name and not (url and token):
+def _romm_collection(merged: dict, url: str | None, token: str | None) -> str:
+    """The collection's name; defaults to DEFAULT_ROMM_COLLECTION when omitted.
+
+    Setting it explicitly requires RomM's address and a token so a misconfigured install fails
+    loudly instead of silently ignoring the name.
+    """
+    if "romm_collection" not in merged:
+        return DEFAULT_ROMM_COLLECTION
+    name = str(merged["romm_collection"]).strip()
+    if not name:
+        raise ValueError("romm_collection cannot be empty")
+    if not (url and token):
         raise ValueError("romm_collection needs romm_url and a RomM token")
     return name
 

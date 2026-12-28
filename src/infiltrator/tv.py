@@ -1,13 +1,12 @@
-"""Put the TV persona's shelf in RomM's folders and tell RomM about it.
+"""Publish the verified library to RomM's folders and keep the TV's shelf collection.
 
-Without `romm_collection`, RomM's folders hold the shelf and nothing else. With it, they hold
-the whole verified library (each game as its chosen emulator's sets) and the shelf is that RomM
-collection.
+RomM's folders hold the whole verified library (each game as its chosen emulator's sets) and the
+TV persona's shelf is a RomM collection. Nothing is ever purged from RomM.
 """
 
 import json
 import sqlite3
-from collections.abc import Collection, Mapping
+from collections.abc import Collection
 from pathlib import Path
 
 from infiltrator.catalogue.games import library_sets
@@ -19,17 +18,11 @@ from infiltrator.catalogue.tv import (
     tv_persona,
 )
 from infiltrator.config import Settings
-from infiltrator.dat import DEFAULT_EMULATOR, FBNEO, Dat
+from infiltrator.dat import DEFAULT_EMULATOR, FBNEO
 from infiltrator.library import emulator_dir
 from infiltrator.publish import PublishResult, Target, check_folders, locked, publish_all
 from infiltrator.romm import RommClient, RommError
 from infiltrator.shelf import current_shelf, stand_ins
-
-
-def bios_needed(dat: Dat, sets: list[str]) -> list[str]:
-    found = {dat.bios_of(dat.games[name]) for name in sets if name in dat.games}
-    return sorted(g.name for g in found if g is not None)
-
 
 Folders = tuple[Path, Path]  # (games, BIOS sets)
 
@@ -58,22 +51,6 @@ def preflight(settings: Settings) -> None:
         check_folders(emulator_dir(settings.library_dir, emulator), *folders)
 
 
-def _target(settings: Settings, dat: Dat, folders: Folders, shelf: list[sqlite3.Row]) -> Target:
-    """One emulator's shelf entries, from its own library folder, with the BIOS its DAT names."""
-    sets = [row["set_name"] for row in shelf if row["emulator"] == dat.emulator]
-    library = emulator_dir(settings.library_dir, dat.emulator)
-    return Target(library, *folders, sets, bios_needed(dat, sets))
-
-
-def _shelf_targets(
-    settings: Settings, dats: Mapping[str, Dat], conn: sqlite3.Connection, persona: str
-) -> list[Target]:
-    """Each emulator with folders: the persona's shelf entries for it, and the BIOS they need."""
-    shelf = current_shelf(conn, persona)
-    folders = publish_folders(settings)
-    return [_target(settings, dats[e], pair, shelf) for e, pair in folders.items()]
-
-
 def _shown_games(emulator: str, games: list[sqlite3.Row], stood_in: Collection[str]) -> list[str]:
     """An emulator's sets RomM should list: a MAME 2003-Plus set is left out once its game is
     shown as another emulator's set, so RomM has one emulator's copy of a game, not both."""
@@ -94,22 +71,16 @@ def _library_targets(settings: Settings, conn: sqlite3.Connection) -> list[Targe
     return targets
 
 
-def publish_tv(
-    settings: Settings, dats: Mapping[str, Dat], conn: sqlite3.Connection
-) -> PublishResult | None:
-    """Make RomM's folders hold what the TV shows; None when there's nothing to publish to.
+def publish_tv(settings: Settings, conn: sqlite3.Connection) -> PublishResult | None:
+    """Make RomM's folders hold the verified library; None when there's nothing to publish to.
 
-    That is the TV persona's shelf, or with `romm_collection` the whole library. Each emulator's
-    sets go to that emulator's folders. Every folder is checked before any changes, under one
-    lock.
+    Each emulator's verified sets (one emulator per game) go to its games folder, and its BIOS
+    sets to its BIOS folder. Every folder is checked before any changes, under one lock.
     """
     persona = tv_persona(conn)
     if persona is None or not publish_folders(settings):
         return None
-    if settings.romm_collection:
-        targets = _library_targets(settings, conn)
-    else:
-        targets = _shelf_targets(settings, dats, conn, persona)
+    targets = _library_targets(settings, conn)
     with locked(settings.db_path.parent / "publish.lock"):
         result = publish_all(targets)
     if result.changed or _collection_behind(settings, conn):
@@ -132,9 +103,7 @@ def _shelf_key(shelf: dict[str, list[str]]) -> str:
 
 
 def _collection_behind(settings: Settings, conn: sqlite3.Connection) -> bool:
-    """With the shelf as a collection: has the shelf changed since the collection matched it?"""
-    if not settings.romm_collection:
-        return False
+    """Has the shelf changed since the RomM collection last matched it?"""
     return romm_shelf(conn) != _shelf_key(shelf_on_tv(settings, conn))
 
 
@@ -175,7 +144,6 @@ def sync_collection(settings: Settings, conn: sqlite3.Connection, client: RommCl
     listed yet changes nothing.
     """
     name = settings.romm_collection
-    assert name is not None
     shelf = shelf_on_tv(settings, conn)
     rom_ids = shelf_rom_ids(client, shelf)
     collection = client.collection(name) or client.create_collection(name)
@@ -186,14 +154,12 @@ def sync_collection(settings: Settings, conn: sqlite3.Connection, client: RommCl
 def _scan_platforms(settings: Settings, client: RommClient) -> list[Exception]:
     """Scan each platform, trying every one; returns what failed.
 
-    Missing ROMs are purged only when the folders hold just the shelf. With the shelf as a
-    collection, a game that left keeps its RomM record, its cover and its id.
+    Nothing is purged from RomM: a game keeps its RomM record, its cover and its id.
     """
-    scan = client.scan_platform if settings.romm_collection else client.refresh_platform
     failures = []
     for platform in romm_platforms(settings):
         try:
-            scan(platform)
+            client.scan_platform(platform)
         except Exception as err:
             failures.append(err)
     return failures
@@ -202,12 +168,11 @@ def _scan_platforms(settings: Settings, client: RommClient) -> list[Exception]:
 def tell_romm(
     settings: Settings, conn: sqlite3.Connection, client: RommClient | None = None
 ) -> None:
-    """If RomM hasn't heard about the last change, rescan each platform, then show the shelf.
+    """If RomM hasn't heard about the last change, rescan each platform and update the shelf.
 
-    RomM shows the shelf once it forgets what left the folders or, with `romm_collection`, once
-    that collection's members are set. The flag clears only if all of it succeeded, so a
-    failure here is retried by the next run. The first failure is raised after every platform
-    was tried, and the collection is left alone unless every scan succeeded.
+    The flag clears only if every scan and the collection update succeeded, so a failure here is
+    retried by the next run. The first scan failure is raised after every platform was tried,
+    and the collection is left alone unless every scan succeeded.
     """
     client = client or romm_client(settings)
     if client is None or not romm_pending(conn):
@@ -215,6 +180,5 @@ def tell_romm(
     failures = _scan_platforms(settings, client)
     if failures:
         raise failures[0]
-    if settings.romm_collection:
-        sync_collection(settings, conn, client)
+    sync_collection(settings, conn, client)
     set_romm_pending(conn, False)

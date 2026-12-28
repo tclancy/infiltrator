@@ -134,9 +134,13 @@ def test_tune_set_by_title(home):
     assert tuned_sets(connect(load_settings().db_path), DEFAULT_EMULATOR) == {"alpha"}
 
 
+COLLECTION = "On the shelf"
+MAME_PLATFORM, FBNEO_PLATFORM = 1, 2
+
+
 @pytest.fixture
 def tv(home, tmp_path, monkeypatch):
-    """RomM's folders, plus a stand-in for RomM that records refreshes.
+    """RomM's folders, plus a fake RomM that scans them and keeps the shelf collection.
 
     The games folder is named `arcade`, as on an install from before emulators: RomM's platform
     is the folder's name.
@@ -144,20 +148,45 @@ def tv(home, tmp_path, monkeypatch):
     shelf, bios = tmp_path / "roms" / "arcade", tmp_path / "bios" / "arcade"
     shelf.mkdir(parents=True)
     bios.mkdir(parents=True)
-    monkeypatch.setenv("INFILTRATOR_SHELF_DIR", str(shelf))
-    monkeypatch.setenv("INFILTRATOR_BIOS_DIR", str(bios))
-    refreshed = []
+    for key, value in {
+        "SHELF_DIR": str(shelf),
+        "BIOS_DIR": str(bios),
+        "ROMM_URL": "http://romm:8080",
+        "ROMM_TOKEN": "rmm_t",
+    }.items():
+        monkeypatch.setenv(f"INFILTRATOR_{key}", value)
+    fake = FakeRomm(
+        platforms=[{"id": MAME_PLATFORM, "fs_slug": "arcade"}],
+        folders={MAME_PLATFORM: shelf},
+    )
 
-    class FakeClient:
-        def refresh_platform(self, slug):
-            refreshed.append(slug)
+    def client(settings):
+        return RommClient(settings.romm_url, settings.romm_token, request=fake, sleep=lambda s: 0)
 
-    monkeypatch.setattr("infiltrator.tv.romm_client", lambda settings: FakeClient())
-    return shelf, refreshed
+    monkeypatch.setattr("infiltrator.tv.romm_client", client)
+    return shelf, fake
 
 
 def on_tv(shelf):
     return sorted(p.stem for p in shelf.iterdir())
+
+
+def tv_shelf(fake, collection=COLLECTION):
+    slugs = {p["id"]: p["fs_slug"] for p in fake.platforms}
+    by_id = {
+        r["id"]: (slugs[r["platform_id"]], r["fs_name"].removesuffix(".zip")) for r in fake.roms
+    }
+    return sorted(by_id[i] for i in fake.members(collection))
+
+
+def scanned(fake):
+    slugs = {p["id"]: p["fs_slug"] for p in fake.platforms}
+    return [
+        slugs[pid]
+        for _m, u, b in fake.calls
+        if u.endswith("/api/tasks/scan")
+        for pid in b.get("platforms", [])
+    ]
 
 
 def stock_drop(home, *names):
@@ -167,39 +196,41 @@ def stock_drop(home, *names):
 
 
 def test_play_fills_and_publishes_the_shelf(home, tv):
-    shelf, refreshed = tv
+    shelf, fake = tv
     stock_drop(home, "alpha", "delta")
     run("persona", "add", "tom", input="\n\n\n\n\n\n")
     result = run("play", "tom")
     assert result.exit_code == 0, result.output
     assert on_tv(shelf) == ["alpha", "delta"]
-    assert refreshed == ["arcade"]
+    assert scanned(fake) == ["arcade"]
+    assert tv_shelf(fake) == [("arcade", "alpha"), ("arcade", "delta")]
     assert "Alpha Blaster" in result.output
 
 
 def test_play_an_unknown_persona_changes_nothing(home, tv):
-    shelf, _ = tv
+    shelf, fake = tv
     assert run("play", "nobody").exit_code == 1
-    assert on_tv(shelf) == []
+    assert on_tv(shelf) == [] and fake.calls == []
 
 
 def test_sieve_puts_new_games_on_the_tv_shelf(home, tv):
-    shelf, _ = tv
+    shelf, fake = tv
     stock_drop(home, "alpha")
     run("persona", "add", "tom", input="\n\n\n\n\n\n")
     run("play", "tom")
     stock_drop(home, "delta")
     assert on_tv(shelf) == ["alpha", "delta"]
+    assert tv_shelf(fake) == [("arcade", "alpha"), ("arcade", "delta")]
 
 
 def test_sieve_without_a_tv_persona_publishes_nothing(home, tv):
-    shelf, refreshed = tv
+    shelf, fake = tv
     stock_drop(home, "alpha")
-    assert on_tv(shelf) == [] and refreshed == []
+    assert on_tv(shelf) == [] and fake.calls == []
 
 
 def test_rotate_of_the_tv_persona_changes_the_tv(home, tv):
-    shelf, _ = tv
+    shelf, fake = tv
     stock_drop(home, "alpha", "delta")
     run("persona", "add", "tom", input="\n\n\n\n\n\n")
     run("play", "tom")
@@ -210,20 +241,23 @@ def test_rotate_of_the_tv_persona_changes_the_tv(home, tv):
     with conn:
         conn.execute("DELETE FROM shelf WHERE set_name = 'delta'")
     run("shelf", "rotate", "tom")  # alpha has been on longest; delta is the best unshelved
-    assert on_tv(shelf) == ["delta"]
+    assert on_tv(shelf) == ["alpha", "delta"]
+    assert tv_shelf(fake) == [("arcade", "delta")]
 
 
 def test_shelf_build_for_another_persona_leaves_the_tv_alone(home, tv):
-    shelf, _ = tv
+    shelf, fake = tv
     stock_drop(home, "alpha", "delta")
     run("persona", "add", "tom", input="\n\n\n\n\n\n")
     run("persona", "add", "kids", input="\n\n\n\n\n\n")
     run("play", "tom")
     before = on_tv(shelf)
+    calls = len(fake.calls)
     for path in shelf.iterdir():
         path.unlink()
     run("shelf", "build", "kids")
     assert on_tv(shelf) == [] and before == ["alpha", "delta"]
+    assert len(fake.calls) == calls
 
 
 def test_a_stranger_in_romms_folder_is_try_again_later(home, tv):
@@ -253,13 +287,15 @@ def test_a_failed_rotate_changes_nothing_so_a_retry_rotates_once(home, tv):
     assert conn.execute("SELECT COUNT(*) FROM shelf_history").fetchone()[0] == before
 
 
-def test_play_with_a_broken_setup_is_try_again_later_and_keeps_the_old_tv(home, tv, tmp_path):
+def test_play_with_a_broken_setup_is_try_again_later_and_keeps_the_old_tv(home, tv):
     shelf, _ = tv
     stock_drop(home, "alpha")
     run("persona", "add", "tom", input="\n\n\n\n\n\n")
     run("persona", "add", "kids", input="\n\n\n\n\n\n")
     run("play", "tom")
-    (tmp_path / "dat.xml").unlink()
+    for path in shelf.iterdir():
+        path.unlink()
+    shelf.rmdir()
     result = run("play", "kids")
     assert result.exit_code == 1 and result.output.strip() == "Try again later!"
     from infiltrator.catalogue import connect
@@ -270,7 +306,7 @@ def test_play_with_a_broken_setup_is_try_again_later_and_keeps_the_old_tv(home, 
 
 
 def test_the_next_sieve_finishes_a_publish_that_failed(home, tv):
-    shelf, _ = tv
+    shelf, fake = tv
     stock_drop(home, "alpha")
     run("persona", "add", "tom", input="\n\n\n\n\n\n")
     run("play", "tom")
@@ -280,6 +316,7 @@ def test_the_next_sieve_finishes_a_publish_that_failed(home, tv):
     (shelf / "stranger.zip").unlink()
     assert run("sieve").exit_code == 0
     assert on_tv(shelf) == ["alpha", "delta"]
+    assert tv_shelf(fake) == [("arcade", "alpha"), ("arcade", "delta")]
 
 
 def test_romm_down_at_a_shell_is_not_an_error(home, tv, monkeypatch):
@@ -288,7 +325,7 @@ def test_romm_down_at_a_shell_is_not_an_error(home, tv, monkeypatch):
     run("persona", "add", "tom", input="\n\n\n\n\n\n")
 
     class Down:
-        def refresh_platform(self, slug):
+        def scan_platform(self, slug):
             raise OSError("RomM is down")
 
     monkeypatch.setattr("infiltrator.tv.romm_client", lambda settings: Down())
@@ -318,20 +355,21 @@ def demo_since():
 
 
 def test_play_new_shows_only_recent_arrivals(home, tv):
-    shelf, refreshed = tv
+    shelf, fake = tv
     stock_library_long_ago(home, "alpha")
     stock_drop(home, "delta")
     run("persona", "add", "tom", input="\n\n\n\n\n\n")
     result = run("play", "tom", "--new")
     assert result.exit_code == 0, result.output
-    assert on_tv(shelf) == ["delta"]
-    assert refreshed == ["arcade"]
+    assert on_tv(shelf) == ["alpha", "delta"]
+    assert scanned(fake) == ["arcade"]
+    assert tv_shelf(fake) == [("arcade", "delta")]
     assert "Delta" in result.output and "Alpha" not in result.output
     assert demo_since() is not None
 
 
 def test_play_new_with_nothing_new_changes_nothing(home, tv):
-    shelf, _ = tv
+    shelf, fake = tv
     stock_library_long_ago(home, "alpha")
     run("rescan")
     run("persona", "add", "tom", input="\n\n\n\n\n\n")
@@ -341,6 +379,7 @@ def test_play_new_with_nothing_new_changes_nothing(home, tv):
     assert result.exit_code == 0, result.output
     assert result.output.strip() == "Nothing new for tom in the last 24 hours."
     assert on_tv(shelf) == ["alpha"]
+    assert tv_shelf(fake) == [("arcade", "alpha")]
     from infiltrator.catalogue import connect
     from infiltrator.catalogue.tv import tv_persona
     from infiltrator.config import load_settings
@@ -349,26 +388,26 @@ def test_play_new_with_nothing_new_changes_nothing(home, tv):
 
 
 def test_a_sieve_during_a_demo_adds_only_new_arrivals(home, tv):
-    shelf, _ = tv
+    _shelf, fake = tv
     stock_drop(home, "delta")
     run("persona", "add", "tom", input="\n\n\n\n\n\n")
     run("play", "tom", "--new")
     stock_library_long_ago(home, "alpha")  # an old set turning up in the library
     assert run("sieve").exit_code == 0
-    assert on_tv(shelf) == ["delta"]
+    assert tv_shelf(fake) == [("arcade", "delta")]
     stock_drop(home, "alphab")  # a real new arrival joins the demo
-    assert on_tv(shelf) == ["alphab", "delta"]
+    assert tv_shelf(fake) == [("arcade", "alphab"), ("arcade", "delta")]
 
 
 def test_shelf_build_ends_the_demo(home, tv):
-    shelf, _ = tv
+    _shelf, fake = tv
     stock_library_long_ago(home, "alpha")
     stock_drop(home, "delta")
     run("persona", "add", "tom", input="\n\n\n\n\n\n")
     run("play", "tom", "--new")
     run("shelf", "build", "tom")
     assert demo_since() is None
-    assert on_tv(shelf) == ["alpha", "delta"]
+    assert tv_shelf(fake) == [("arcade", "alpha"), ("arcade", "delta")]
 
 
 def test_a_plain_play_ends_the_demo(home, tv):
@@ -388,7 +427,7 @@ def stock_library_hours_ago(home, hours, *names):
 
 
 def test_play_new_days_reaches_further_back(home, tv):
-    shelf, _ = tv
+    shelf, fake = tv
     stock_library_hours_ago(home, 70, "alpha")
     run("rescan")
     run("persona", "add", "tom", input="\n\n\n\n\n\n")
@@ -396,6 +435,7 @@ def test_play_new_days_reaches_further_back(home, tv):
     result = run("play", "tom", "--new", "--days", "3")
     assert result.exit_code == 0, result.output
     assert on_tv(shelf) == ["alpha"]
+    assert tv_shelf(fake) == [("arcade", "alpha")]
 
 
 def test_play_new_days_refuses_zero(home):
@@ -475,16 +515,17 @@ def test_shelf_drop_for_one_persona_leaves_others_alone(home):
 
 # Requirement 8: drop of TV persona changes the TV
 def test_shelf_drop_of_tv_persona_changes_the_tv(home, tv):
-    shelf, refreshed = tv
+    shelf, fake = tv
     stock_drop(home, "alpha", "delta")
     run("persona", "add", "tom", input="\n\n\n\n\n\n")
     run("play", "tom")
-    assert on_tv(shelf) == ["alpha", "delta"]
+    assert tv_shelf(fake) == [("arcade", "alpha"), ("arcade", "delta")]
     result = run("shelf", "drop", "tom", "Alpha Blaster")
     assert result.exit_code == 0, result.output
-    # alpha should be gone from TV
-    assert on_tv(shelf) == ["delta"]
-    assert "arcade" in refreshed
+    # alpha stays in RomM's library folder, and leaves the TV's shelf collection
+    assert on_tv(shelf) == ["alpha", "delta"]
+    assert tv_shelf(fake) == [("arcade", "delta")]
+    assert "arcade" in scanned(fake)
 
 
 # Requirement 6: add returns Try again later! for non-existent game
@@ -556,18 +597,19 @@ def test_shelf_add_for_one_persona_leaves_others_alone(home):
 
 # Requirement 8: add of TV persona changes the TV
 def test_shelf_add_of_tv_persona_changes_the_tv(home, tv):
-    shelf, refreshed = tv
+    shelf, fake = tv
     stock_drop(home, "alpha", "delta")
     run("persona", "add", "tom", input="\n\n\n\n\n\n")
     run("play", "tom")
-    assert on_tv(shelf) == ["alpha", "delta"]
+    assert tv_shelf(fake) == [("arcade", "alpha"), ("arcade", "delta")]
     run("shelf", "drop", "tom", "Alpha Blaster")
-    assert on_tv(shelf) == ["delta"]
+    assert tv_shelf(fake) == [("arcade", "delta")]
     result = run("shelf", "add", "tom", "Alpha Blaster")
     assert result.exit_code == 0, result.output
-    # alpha should be back on TV
+    # alpha should be back on the TV shelf
     assert on_tv(shelf) == ["alpha", "delta"]
-    assert refreshed.count("arcade") >= 2
+    assert tv_shelf(fake) == [("arcade", "alpha"), ("arcade", "delta")]
+    assert scanned(fake).count("arcade") >= 2
 
 
 def test_a_configured_fbneo_set_list_is_read_by_every_sieve(home, tmp_path, monkeypatch):
@@ -821,57 +863,62 @@ def test_tune_set_to_fbneo_says_so_when_no_fbneo_set_can_be_built(fbneo_home):
 @pytest.fixture
 def fbneo_tv(fbneo_home, tv, tmp_path, monkeypatch):
     """The TV with FBNeo's folders beside MAME 2003-Plus's; tom watching Alpha and Delta."""
+    mame_shelf, fake = tv
     folders = tmp_path / "roms" / "fbneo", tmp_path / "bios" / "fbneo"
     for folder in folders:
         folder.mkdir(parents=True)
     monkeypatch.setenv("INFILTRATOR_FBNEO_SHELF_DIR", str(folders[0]))
     monkeypatch.setenv("INFILTRATOR_FBNEO_BIOS_DIR", str(folders[1]))
+    fake.platforms.append({"id": FBNEO_PLATFORM, "fs_slug": "fbneo"})
+    fake.folders[FBNEO_PLATFORM] = folders[0]
     stock_drop(fbneo_home, "alpha", "delta")
     run("persona", "add", "tom", input="\n\n\n\n\n\n")
     assert run("play", "tom").exit_code == 0
-    return tv[0], folders[0]
+    return mame_shelf, folders[0], fake
 
 
 def test_tuning_a_shelved_game_to_fbneo_switches_it_on_the_tv(fbneo_tv):
-    mame_tv, fbneo_tv_folder = fbneo_tv
+    mame_tv, fbneo_tv_folder, fake = fbneo_tv
     assert on_tv(mame_tv) == ["alpha", "delta"]
     result = tune("Alpha Blaster", "--emulator", "fbneo")
     assert result.exit_code == 0, result.output
     assert on_tv(mame_tv) == ["delta"] and on_tv(fbneo_tv_folder) == ["alphaua"]
+    assert tv_shelf(fake) == [("arcade", "delta"), ("fbneo", "alphaua")]
     shown = run("shelf", "show", "tom").output.splitlines()
     assert shown == ["Alpha Blaster", "Delta"]  # one Alpha Blaster, by its MAME title
 
 
 def test_tuning_back_to_mame_puts_the_mame_set_back_on_the_tv(fbneo_tv):
-    mame_tv, fbneo_tv_folder = fbneo_tv
+    mame_tv, _fbneo_tv_folder, fake = fbneo_tv
     tune("Alpha Blaster", "--emulator", "fbneo")
     assert tune("Alpha Blaster", "--emulator", DEFAULT_EMULATOR).exit_code == 0
-    assert on_tv(mame_tv) == ["alpha", "delta"] and on_tv(fbneo_tv_folder) == []
+    assert on_tv(mame_tv) == ["alpha", "delta"]
+    assert tv_shelf(fake) == [("arcade", "alpha"), ("arcade", "delta")]
 
 
 def test_drop_and_add_by_title_act_on_the_fbneo_set(fbneo_tv):
-    mame_tv, fbneo_tv_folder = fbneo_tv
+    _mame_tv, _fbneo_tv_folder, fake = fbneo_tv
     tune("Alpha Blaster", "--emulator", "fbneo")
     result = run("shelf", "drop", "tom", "Alpha Blaster")
     assert result.output == "Out: Alpha Blaster\n"
-    assert on_tv(fbneo_tv_folder) == [] and on_tv(mame_tv) == ["delta"]
+    assert tv_shelf(fake) == [("arcade", "delta")]
     result = run("shelf", "add", "tom", "alpha blaster")
     assert result.output == "In: Alpha Blaster\n"
-    assert on_tv(fbneo_tv_folder) == ["alphaua"] and on_tv(mame_tv) == ["delta"]
+    assert tv_shelf(fake) == [("arcade", "delta"), ("fbneo", "alphaua")]
 
 
 def test_rotating_out_an_fbneo_set_prints_its_title(fbneo_tv):
-    _mame_tv, fbneo_tv_folder = fbneo_tv
+    _mame_tv, _fbneo_tv_folder, fake = fbneo_tv
     tune("Alpha Blaster", "--emulator", "fbneo")
     with catalogue() as conn:  # alpha has been on longest; make it the only one that may go
         conn.execute("DELETE FROM shelf WHERE set_name = 'delta'")
     result = run("shelf", "rotate", "tom")
     assert result.output.splitlines() == ["Out: Alpha Blaster", "In: Delta"]
-    assert on_tv(fbneo_tv_folder) == []
+    assert tv_shelf(fake) == [("arcade", "delta")]
 
 
 def test_a_sieve_settles_a_game_whose_fbneo_set_left_the_library(fbneo_tv):
-    mame_tv, fbneo_tv_folder = fbneo_tv
+    mame_tv, fbneo_tv_folder, fake = fbneo_tv
     tune("Alpha Blaster", "--emulator", "fbneo")
     (fbneo_tv_folder / "alphaua.zip").unlink()
     (fbneo_tv_folder.parents[1] / "library" / "fbneo" / "alphaua.zip").unlink()
@@ -879,6 +926,7 @@ def test_a_sieve_settles_a_game_whose_fbneo_set_left_the_library(fbneo_tv):
         conn.execute("DELETE FROM game_emulators")
     assert run("sieve").exit_code == 0
     assert on_tv(mame_tv) == ["alpha", "delta"] and on_tv(fbneo_tv_folder) == []
+    assert tv_shelf(fake) == [("arcade", "alpha"), ("arcade", "delta")]
     shelf_rows = catalogue().execute("SELECT emulator, set_name FROM shelf ORDER BY 2")
     assert [tuple(r) for r in shelf_rows] == [
         (DEFAULT_EMULATOR, "alpha"),
@@ -897,16 +945,17 @@ def fbneo_set_appears(home, name="alphaua"):
     "command", [("shelf", "drop", "tom", "Delta"), ("play", "tom"), ("shelf", "build", "tom")]
 )
 def test_every_shelf_change_first_settles_the_shelf(fbneo_tv, command):
-    mame_tv, fbneo_tv_folder = fbneo_tv
+    mame_tv, fbneo_tv_folder, fake = fbneo_tv
     choose_directly("alpha")
     fbneo_set_appears(fbneo_tv_folder.parents[1] / "drop")
     assert on_tv(mame_tv) == ["alpha", "delta"]
     assert run(*command).exit_code == 0
     assert on_tv(fbneo_tv_folder) == ["alphaua"] and "alpha" not in on_tv(mame_tv)
+    assert ("fbneo", "alphaua") in tv_shelf(fake) and ("arcade", "alpha") not in tv_shelf(fake)
 
 
 def test_a_demo_leaves_no_set_of_an_emulator_the_tv_no_longer_shows(fbneo_tv, monkeypatch):
-    mame_tv, _ = fbneo_tv
+    mame_tv, _fbneo_tv_folder, fake = fbneo_tv
     tune("Alpha Blaster", "--emulator", "fbneo")
     monkeypatch.delenv("INFILTRATOR_FBNEO_SHELF_DIR")
     monkeypatch.delenv("INFILTRATOR_FBNEO_BIOS_DIR")
@@ -917,23 +966,22 @@ def test_a_demo_leaves_no_set_of_an_emulator_the_tv_no_longer_shows(fbneo_tv, mo
         (DEFAULT_EMULATOR, "delta"),
     ]
     assert on_tv(mame_tv) == ["alpha", "delta"]
+    assert tv_shelf(fake) == [("arcade", "alpha"), ("arcade", "delta")]
 
 
 def test_without_fbneo_folders_a_game_tuned_to_fbneo_stays_on_mame(fbneo_home, tv):
-    mame_tv, _ = tv
+    mame_tv, fake = tv
     stock_drop(fbneo_home, "alpha")
     run("persona", "add", "tom", input="\n\n\n\n\n\n")
     run("play", "tom")
     assert tune("Alpha Blaster", "--emulator", "fbneo").exit_code == 0
     assert fbneo_library(fbneo_home) == ["alphaua.zip"]  # built, ready for when it can be shown
     assert on_tv(mame_tv) == ["alpha"]
+    assert tv_shelf(fake) == [("arcade", "alpha")]
     assert run("shelf", "show", "tom").output == "Alpha Blaster\n"
 
 
 # The shelf as a RomM collection.
-
-COLLECTION = "On the shelf"
-MAME_PLATFORM = 1
 
 
 @pytest.fixture
@@ -1005,7 +1053,7 @@ def test_drop_add_and_rotate_change_the_collection_and_no_file(collection_tv):
     assert [c["id"] for c in fake.collections] == [fake.collections[0]["id"]]  # made once
 
 
-def test_with_a_collection_romm_is_never_asked_to_purge_missing_roms(collection_tv, home):
+def test_romm_is_never_asked_to_purge_missing_roms(collection_tv, home):
     _folder, fake = collection_tv
     run("play", "tom")
     run("shelf", "drop", "tom", "Delta")
@@ -1018,13 +1066,13 @@ def test_with_a_collection_romm_is_never_asked_to_purge_missing_roms(collection_
     assert fake.cleanups() == []
 
 
-def test_without_a_collection_the_purge_still_runs(collection_tv, monkeypatch):
+def test_default_collection_is_used_without_setting_romm_collection(collection_tv, monkeypatch):
     folder, fake = collection_tv
     monkeypatch.delenv("INFILTRATOR_ROMM_COLLECTION")
     assert run("play", "tom").exit_code == 0
-    assert on_tv(folder) == ["alpha", "delta"]
-    assert fake.cleanups() == [{"platform_ids": [MAME_PLATFORM]}]
-    assert fake.collections == []
+    assert on_tv(folder) == ["alpha", "alphab", "delta"]
+    assert fake.members(COLLECTION) == in_romm(fake, "alpha", "delta")
+    assert fake.cleanups() == []
 
 
 @pytest.mark.parametrize("forbidden", ["/api/roms", "/api/collections"])
@@ -1077,17 +1125,20 @@ def fbneo_only_tv(fbneo_home, tv, tmp_path, monkeypatch):
 
     FBNeo's `alpha` is a1 and aw2. MAME's `alpha` needs a2, which nobody has, so the zip is held.
     """
+    mame_shelf, fake = tv
     folders = tmp_path / "roms" / "fbneo", tmp_path / "bios" / "fbneo"
     for folder in folders:
         folder.mkdir(parents=True)
     monkeypatch.setenv("INFILTRATOR_FBNEO_SHELF_DIR", str(folders[0]))
     monkeypatch.setenv("INFILTRATOR_FBNEO_BIOS_DIR", str(folders[1]))
+    fake.platforms.append({"id": FBNEO_PLATFORM, "fs_slug": "fbneo"})
+    fake.folders[FBNEO_PLATFORM] = folders[0]
     stock_drop(fbneo_home, "delta")
     run("persona", "add", "tom", input="\n\n\n\n\n\n")
     assert run("play", "tom").exit_code == 0
     held = make_zip(fbneo_home / "world.zip", fbneo_chips_for("alpha"))
     assert run("sieve").output == "Nothing new.\n" and held.exists()
-    return tv[0], folders[0], held
+    return mame_shelf, folders[0], held, fake
 
 
 def test_a_game_held_for_fbneo_only_cannot_be_named_without_choosing_fbneo(fbneo_only_tv):
@@ -1097,7 +1148,7 @@ def test_a_game_held_for_fbneo_only_cannot_be_named_without_choosing_fbneo(fbneo
 
 
 def test_a_game_held_for_fbneo_only_is_chosen_built_and_shown_by_name(fbneo_only_tv):
-    mame_tv, fbneo_folder, held = fbneo_only_tv
+    mame_tv, fbneo_folder, held, fake = fbneo_only_tv
     result = tune("alpha blaster", "--emulator", "fbneo")
     assert result.exit_code == 0, result.output
     assert result.output == "Saved.\n"
@@ -1105,27 +1156,29 @@ def test_a_game_held_for_fbneo_only_is_chosen_built_and_shown_by_name(fbneo_only
     assert fbneo_library(held.parent) == ["alpha.zip"]
     assert not held.exists()  # its chips are in the library now
     assert on_tv(fbneo_folder) == ["alpha"] and on_tv(mame_tv) == ["delta"]
+    assert tv_shelf(fake) == [("arcade", "delta"), ("fbneo", "alpha")]
     assert run("shelf", "show", "tom").output.splitlines() == ["Alpha Blaster", "Delta"]
 
 
 def test_a_game_held_for_fbneo_only_is_dropped_and_added_by_its_title(fbneo_only_tv):
-    mame_tv, fbneo_folder, _held = fbneo_only_tv
+    _mame_tv, _fbneo_folder, _held, fake = fbneo_only_tv
     tune("Alpha Blaster", "--emulator", "fbneo")
     assert run("shelf", "drop", "tom", "Alpha Blaster").output == "Out: Alpha Blaster\n"
-    assert on_tv(fbneo_folder) == [] and on_tv(mame_tv) == ["delta"]
+    assert tv_shelf(fake) == [("arcade", "delta")]
     assert run("sieve").exit_code == 0  # a dropped game is not brought back by the top-up
-    assert on_tv(fbneo_folder) == []
+    assert tv_shelf(fake) == [("arcade", "delta")]
     assert run("shelf", "add", "tom", "alpha blaster").output == "In: Alpha Blaster\n"
-    assert on_tv(fbneo_folder) == ["alpha"]
+    assert tv_shelf(fake) == [("arcade", "delta"), ("fbneo", "alpha")]
 
 
 def test_a_game_held_for_fbneo_only_still_follows_the_personas_language(fbneo_only_tv):
-    _mame_tv, fbneo_folder, held = fbneo_only_tv
+    _mame_tv, fbneo_folder, held, fake = fbneo_only_tv
     meta = held.parent.parent / "meta" / "languages.ini"
     meta.write_text("[English]\ndelta\n[Japanese]\nalpha\n")
     assert tune("Alpha Blaster", "--emulator", "fbneo").exit_code == 0
     assert fbneo_library(held.parent) == ["alpha.zip"]  # built and kept, as any verified set is
-    assert on_tv(fbneo_folder) == []
+    assert on_tv(fbneo_folder) == ["alpha"]  # published in the library folder, not on tom's shelf
+    assert tv_shelf(fake) == [("arcade", "delta")]
     result = run("shelf", "add", "tom", "Alpha Blaster")
     assert result.exit_code == 1 and result.output == "Try again later!\n"
     assert run("shelf", "show", "tom").output.splitlines() == ["Delta"]
@@ -1139,7 +1192,7 @@ def test_a_game_held_for_fbneo_only_borrows_its_controls_from_mames_list(fbneo_o
 
 
 def test_a_game_waiting_for_its_bios_says_which_one(fbneo_only_tv):
-    _mame_tv, fbneo_folder, held = fbneo_only_tv
+    _mame_tv, fbneo_folder, held, _fake = fbneo_only_tv
     from conftest import label_bytes
 
     make_zip(held.parent / "beta-fb.zip", {"fb-b1.bin": label_bytes("b1")})
@@ -1249,7 +1302,7 @@ def test_shelf_commands_accept_verbose_and_show_why_they_failed(home, tv, comman
 
 
 def test_play_new_includes_fbneo_only_arrivals(fbneo_only_tv):
-    mame_tv, fbneo_folder, held = fbneo_only_tv
+    _mame_tv, _fbneo_folder, held, fake = fbneo_only_tv
     delta_zip = held.parent.parent / "library" / DEFAULT_EMULATOR / "delta.zip"
     os.utime(delta_zip, (A_MONTH_AGO, A_MONTH_AGO))
     with catalogue() as conn:
@@ -1261,7 +1314,7 @@ def test_play_new_includes_fbneo_only_arrivals(fbneo_only_tv):
     result = run("play", "tom", "--new")
     assert result.exit_code == 0, result.output
     assert result.output.splitlines() == ["Alpha Blaster"]
-    assert on_tv(fbneo_folder) == ["alpha"] and on_tv(mame_tv) == []
+    assert tv_shelf(fake) == [("fbneo", "alpha")]
 
 
 def test_issue_log_finds_a_chosen_fbneo_only_game(fbneo_only_tv):

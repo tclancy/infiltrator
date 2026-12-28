@@ -1,14 +1,11 @@
-"""Tell RomM what changed: scan a platform, forget games whose files left, keep a collection.
+"""Tell RomM what changed: scan a platform, list its ROMs, and keep the shelf collection.
 
-RomM's own watcher scans 5 minutes after a file appears, but a removed file
-only becomes "missing" and stays listed, so a rotated-out game would linger on
-the TV unless the cleanup task deletes its record (and its cover with it).
-With the shelf as a collection nothing leaves the folders, so the collection's
-members change instead and no record is deleted.
+RomM's folders hold the whole verified library and the TV's shelf is a RomM
+collection, so nothing is ever purged from RomM: rotated-out games keep their
+records and covers.
 
-Endpoints, parameters and payloads as in RomM 5.4.1: backend/endpoints/tasks.py (scans, the
-cleanup task), backend/endpoints/roms/__init__.py (`GET /api/roms`) and
-backend/endpoints/collections.py.
+Endpoints, parameters and payloads as in RomM 5.4.1: backend/endpoints/tasks.py (scans),
+backend/endpoints/roms/__init__.py (`GET /api/roms`) and backend/endpoints/collections.py.
 """
 
 import json
@@ -125,11 +122,6 @@ class RommClient:
         pid = self._known_platform(fs_slug)
         self.wait_for(self.start_scan(pid))
         return pid
-
-    def refresh_platform(self, fs_slug: str) -> None:
-        """Quick-scan one platform, and only once that finished, purge its missing ROMs."""
-        pid = self.scan_platform(fs_slug)
-        self._call("POST", "/api/tasks/run/cleanup_missing_roms", {"platform_ids": [pid]})
 
     def _roms_page(self, platform_id: int, offset: int) -> dict:
         """One page of a platform's ROMs whose files are there, without the UI's extras."""
