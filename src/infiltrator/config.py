@@ -46,6 +46,9 @@ class Settings:
     # The RomM collection that holds the TV's shelf. Set, RomM's folders hold the whole library
     # and the shelf is this collection; unset, the folders hold the shelf and nothing else.
     romm_collection: str | None = None
+    # Scheduled shelf rotation: unset means manual only; set, rotate_count games swap every N days.
+    rotate_days: int | None = None
+    rotate_count: int = 1
 
     @property
     def budget(self) -> Budget:
@@ -69,6 +72,8 @@ def _merge_env(raw: dict, env: Mapping[str, str]) -> dict:
         "shelf_size",
         "romm_url",
         "romm_collection",
+        "rotate_days",
+        "rotate_count",
     )
     for key in keys:
         value = env.get(f"INFILTRATOR_{key.upper()}")
@@ -82,6 +87,20 @@ def _shelf_size(value) -> int:
     if not SHELF_MIN <= size <= SHELF_MAX:
         raise ValueError(f"shelf_size must be {SHELF_MIN}-{SHELF_MAX}, got {size}")
     return size
+
+
+def _positive_int(key: str, value) -> int:
+    number = int(value)
+    if number < 1:
+        raise ValueError(f"{key} must be at least 1, got {number}")
+    return number
+
+
+def _rotate_days(merged: dict) -> int | None:
+    raw = merged.get("rotate_days")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    return _positive_int("rotate_days", raw)
 
 
 def _megabytes(key: str, value) -> int:
@@ -171,4 +190,6 @@ def load_settings(env: Mapping[str, str] = os.environ, config_file: Path | None 
         romm_url=romm_url,
         romm_token=token,
         romm_collection=_romm_collection(merged, romm_url, token),
+        rotate_days=_rotate_days(merged),
+        rotate_count=_positive_int("rotate_count", merged.get("rotate_count", 1)),
     )

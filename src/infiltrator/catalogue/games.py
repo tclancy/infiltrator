@@ -21,7 +21,7 @@ from infiltrator.library import emulator_dir
 from infiltrator.metadata import SetMeta
 from infiltrator.names import title
 from infiltrator.rebuild import bios_ready, set_is_valid
-from infiltrator.standins import stands_in_for
+from infiltrator.standins import fbneo_only_family_of, stands_in_for
 
 IDENTITY_COLUMNS = (
     "emulator, set_name, parent, family, description, title, year, manufacturer, is_bios, path, "
@@ -146,6 +146,21 @@ def _standing_in(identity: tuple, borrowed: tuple | None) -> tuple:
     return identity[:title_at] + borrowed[:1] + identity[title_at + 1 :] + borrowed[1:]
 
 
+def _native_play(meta: SetMeta) -> tuple:
+    """Metadata-file play columns for an FBNeo-only game (FBNeo's DAT lacks control/buttons)."""
+    return (
+        meta.language,
+        None if meta.mature is None else int(meta.mature),
+        meta.genre,
+        meta.players,
+        None,
+        None,
+        meta.quality_tier,
+        None,
+        None,
+    )
+
+
 def _sync_other(
     conn: sqlite3.Connection,
     folder: Path,
@@ -153,15 +168,24 @@ def _sync_other(
     now: str,
     mame: Dat | None,
     meta: Mapping[str, SetMeta],
+    other_meta: Mapping[str, SetMeta] | None = None,
 ) -> list[Game]:
-    """Each set under the MAME family it stands in for, after the MAME rows are in."""
+    """Each set under the MAME family it stands in for, or its own FBNeo-only family."""
     games = verified_sets(folder, dat)
     family_of = stands_in_for(mame, dat) if games and mame is not None else {}
+    native_of = fbneo_only_family_of(mame, dat) if games and mame is not None else {}
+    own_meta = other_meta or {}
     rows = []
     for g in games:
-        family = family_of.get(g.name)  # never a BIOS: those stand in for nothing
-        identity = _identity(g, dat, folder / f"{g.name}.zip", now, family)
-        rows.append(_standing_in(identity, _borrowed(conn, mame, meta, family)))
+        mame_family = family_of.get(g.name)  # never a BIOS: those stand in for nothing
+        if mame_family is not None:
+            identity = _identity(g, dat, folder / f"{g.name}.zip", now, mame_family)
+            rows.append(_standing_in(identity, _borrowed(conn, mame, meta, mame_family)))
+        else:
+            family = native_of.get(g.name)
+            identity = _identity(g, dat, folder / f"{g.name}.zip", now, family)
+            play = NOTHING_BORROWED if g.is_bios else _native_play(own_meta.get(g.name, SetMeta()))
+            rows.append(identity + play)
     _insert(conn, f"{IDENTITY_COLUMNS}, {PLAY_COLUMNS}", rows)
     return games
 
@@ -176,10 +200,13 @@ def sync_games(
     library: Path,
     dats: Mapping[str, Dat],
     meta: Mapping[str, SetMeta],
+    *,
+    other_meta: Mapping[str, Mapping[str, SetMeta]] | None = None,
 ) -> int:
     """Replace the games table with every verified set of every emulator; returns the count.
 
     `meta` is the MAME 2003-Plus metadata (see `metadata.load_metadata`).
+    `other_meta` is optional per-emulator direct metadata for sets with no MAME family.
     """
     now = utcnow()
     count = 0
@@ -190,7 +217,15 @@ def sync_games(
             if emulator == DEFAULT_EMULATOR:
                 games = _sync_mame(conn, folder, dat, meta, now)
             else:
-                games = _sync_other(conn, folder, dat, now, dats.get(DEFAULT_EMULATOR), meta)
+                games = _sync_other(
+                    conn,
+                    folder,
+                    dat,
+                    now,
+                    dats.get(DEFAULT_EMULATOR),
+                    meta,
+                    (other_meta or {}).get(emulator),
+                )
             record_arrivals(conn, emulator, {g.name: folder / f"{g.name}.zip" for g in games})
             count += len(games)
     return count

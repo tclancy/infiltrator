@@ -112,12 +112,55 @@ def with_bios(fbneo: Dat, names: Iterable[str]) -> frozenset[str]:
     return frozenset(wanted)
 
 
+def _mame_families(mame: Dat) -> frozenset[str]:
+    return frozenset(mame.family(game) for game in _games(mame))
+
+
+def fbneo_only_sets(mame: Dat, fbneo: Dat) -> dict[str, frozenset[str]]:
+    """FBNeo-only family → the FBNeo sets in it (games sharing no ROM with any MAME family).
+
+    Uses FBNeo's own family name, prefixed with `<emulator>:` only if an unrelated MAME family
+    already bears that name.
+    """
+    stood_in = set(stands_in_for(mame, fbneo))
+    taken = _mame_families(mame)
+    found: dict[str, set[str]] = defaultdict(set)
+    for game in _games(fbneo):
+        if game.name in stood_in:
+            continue
+        fam = fbneo.family(game)
+        key = f"{fbneo.emulator}:{fam}" if fam in taken else fam
+        found[key].add(game.name)
+    return {family: frozenset(names) for family, names in found.items()}
+
+
+def fbneo_only_family_of(mame: Dat, fbneo: Dat) -> dict[str, str]:
+    """FBNeo set → its FBNeo-only family name, for sets that stand in for no MAME family."""
+    return {
+        name: family for family, names in fbneo_only_sets(mame, fbneo).items() for name in names
+    }
+
+
+def sets_for_family(mame: Dat, fbneo: Dat, family: str) -> frozenset[str]:
+    """Every FBNeo set for `family`, whether it stands in for a MAME game or is FBNeo-only."""
+    matched = standins(mame, fbneo, [family]).get(family)
+    if matched:
+        return matched
+    return fbneo_only_sets(mame, fbneo).get(family, frozenset())
+
+
 def fbneo_wanted(mame: Dat, fbneo: Dat, families: Collection[str]) -> frozenset[str]:
-    """What to build for games chosen to run on FBNeo: every stand-in, and the BIOS it needs."""
+    """What to build for games chosen to run on FBNeo: stand-ins, FBNeo-only sets, and BIOS."""
     if not families:
         return frozenset()
-    found = standins(mame, fbneo, families)
-    return with_bios(fbneo, (name for names in found.values() for name in names))
+    wanted_families = set(families)
+    found = standins(mame, fbneo, wanted_families)
+    native = {
+        fam: names for fam, names in fbneo_only_sets(mame, fbneo).items() if fam in wanted_families
+    }
+    return with_bios(
+        fbneo, (name for group in (*found.values(), *native.values()) for name in group)
+    )
 
 
 def families_titled(mame: Dat, wanted: str) -> frozenset[str]:
@@ -125,4 +168,15 @@ def families_titled(mame: Dat, wanted: str) -> frozenset[str]:
     name = wanted.casefold()
     return frozenset(
         mame.family(game) for game in _games(mame) if title(game.description).casefold() == name
+    )
+
+
+def fbneo_only_families_titled(mame: Dat, fbneo: Dat, wanted: str) -> frozenset[str]:
+    """The FBNeo-only families matching this title (case-insensitive)."""
+    name = wanted.casefold()
+    native_of = fbneo_only_family_of(mame, fbneo)
+    return frozenset(
+        native_of[game.name]
+        for game in _games(fbneo)
+        if game.name in native_of and title(game.description).casefold() == name
     )
