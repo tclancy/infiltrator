@@ -406,6 +406,20 @@ def test_an_unchanged_shelf_asks_romm_nothing(library):
     assert len(fake.calls) == asked
 
 
+def test_changing_romm_collection_marks_collection_behind_and_syncs_new_collection(library):
+    settings, conn, folders = library
+    fake = fake_romm(folders)
+    sync(settings, conn, fake)
+    assert not romm_pending(conn)
+
+    renamed = dataclasses.replace(settings, romm_collection="Living Room Shelf")
+    assert not publish_tv(renamed, conn).changed
+    assert romm_pending(conn)
+    tell_romm(renamed, conn, romm_client(fake))
+    assert fake.members("Living Room Shelf") == ids(fake, (MAME_ID, "alpha"), (FBNEO_ID, "betafb"))
+    assert not romm_pending(conn)
+
+
 def test_romm_is_never_asked_to_purge_missing_roms(library):
     settings, conn, folders = library
     fake = fake_romm(folders)

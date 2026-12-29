@@ -103,13 +103,13 @@ def shelf_on_tv(settings: Settings, conn: sqlite3.Connection) -> dict[str, list[
     }
 
 
-def _shelf_key(shelf: dict[str, list[str]]) -> str:
-    return json.dumps(shelf, sort_keys=True)
+def _shelf_key(shelf: dict[str, list[str]], collection: str) -> str:
+    return json.dumps({"collection": collection, "shelf": shelf}, sort_keys=True)
 
 
 def _collection_behind(settings: Settings, conn: sqlite3.Connection) -> bool:
-    """Has the shelf changed since the RomM collection last matched it?"""
-    return romm_shelf(conn) != _shelf_key(shelf_on_tv(settings, conn))
+    """Has the shelf or target collection changed since RomM last matched it?"""
+    return romm_shelf(conn) != _shelf_key(shelf_on_tv(settings, conn), settings.romm_collection)
 
 
 def romm_client(settings: Settings) -> RommClient | None:
@@ -153,7 +153,7 @@ def sync_collection(settings: Settings, conn: sqlite3.Connection, client: RommCl
     rom_ids = shelf_rom_ids(client, shelf)
     collection = client.collection(name) or client.create_collection(name)
     client.set_collection_roms(collection, rom_ids)
-    set_romm_shelf(conn, _shelf_key(shelf))
+    set_romm_shelf(conn, _shelf_key(shelf, name))
 
 
 def _scan_platforms(settings: Settings, client: RommClient) -> list[Exception]:
