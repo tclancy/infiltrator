@@ -135,3 +135,32 @@ def test_tuned_targets_matches_catalogue_and_falls_back_to_dat(tmp_path, synthet
         {"beta"},
     )
     assert tuned_targets(settings, conn, "No Such Game") == ([], set())
+
+
+def test_tuned_targets_does_not_collide_non_mame_set_name_with_mame_tuning(tmp_path, synthetic_dat):
+    conn = _db(tmp_path)
+    settings = Settings(
+        drop_dir=tmp_path / "drop",
+        library_dir=tmp_path / "library",
+        db_path=tmp_path / "c.db",
+        dat_path=synthetic_dat,
+        metadata_dir=tmp_path / "meta",
+    )
+    add_game(conn, "delta", family="delta", title="Delta")
+    add_game(conn, "delta", emulator=FBNEO, family="fbneo:delta", title="Delta Striker")
+    set_tuning(conn, DEFAULT_EMULATOR, "delta", "sabrina", "mame remap")
+    set_tuning(conn, DEFAULT_EMULATOR, "fbneo:delta", "sabrina", "fbneo remap")
+    choose_emulator(conn, "fbneo:delta", FBNEO)
+
+    assert tuned_targets(settings, conn, "Delta Striker") == (
+        [(DEFAULT_EMULATOR, "fbneo:delta")],
+        {"fbneo:delta"},
+    )
+    assert tuned_targets(settings, conn, "fbneo:delta") == (
+        [(DEFAULT_EMULATOR, "fbneo:delta")],
+        {"fbneo:delta"},
+    )
+    assert tuned_targets(settings, conn, "Delta") == (
+        [(DEFAULT_EMULATOR, "delta")],
+        set(),
+    )

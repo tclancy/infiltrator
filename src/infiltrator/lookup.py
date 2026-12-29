@@ -11,7 +11,7 @@ from infiltrator.dat import DEFAULT_EMULATOR
 from infiltrator.dats import load_dats
 from infiltrator.names import Key, set_label
 from infiltrator.personas import CHOOSABLE
-from infiltrator.standins import families_titled
+from infiltrator.standins import families_titled, fbneo_only_families_titled
 
 
 @dataclass(frozen=True)
@@ -76,11 +76,11 @@ def choosable_for_title(conn: sqlite3.Connection, game_title: str) -> Key | None
     return (best["emulator"], best["set_name"])
 
 
-def family_of(conn: sqlite3.Connection, set_name: str) -> str:
-    """The game a MAME 2003-Plus set is a version of."""
+def family_of(conn: sqlite3.Connection, set_name: str, emulator: str = DEFAULT_EMULATOR) -> str:
+    """The game a catalogued set is a version of."""
     row = conn.execute(
         "SELECT family FROM games WHERE emulator = ? AND set_name = ?",
-        (DEFAULT_EMULATOR, set_name),
+        (emulator, set_name),
     ).fetchone()
     return row["family"]
 
@@ -139,18 +139,24 @@ def tuned_targets(
 ) -> tuple[list[Key], set[str]]:
     """Find saved control_tuning keys and game_emulators families for a title or set name."""
     rows = conn.execute(
-        "SELECT set_name, family FROM games "
-        "WHERE title = ? COLLATE NOCASE OR set_name = ? COLLATE NOCASE "
+        "SELECT emulator, set_name, family FROM games "
+        "WHERE title = ? COLLATE NOCASE "
+        "OR (emulator = ? AND set_name = ? COLLATE NOCASE) "
         "OR family = ? COLLATE NOCASE",
-        (game, game, game),
+        (game, DEFAULT_EMULATOR, game, game),
     ).fetchall()
     families = {r["family"] for r in rows} | {game}
-    names = {r["set_name"] for r in rows} | families
+    names = {r["set_name"] for r in rows if r["emulator"] == DEFAULT_EMULATOR} | families
     tuning_keys, matched_families = _match_tuned(conn, names, families)
     if tuning_keys or matched_families:
         return tuning_keys, matched_families
     try:
-        dat_families = families_titled(load_dats(config)[DEFAULT_EMULATOR], game)
+        dats = load_dats(config)
+        mame = dats[DEFAULT_EMULATOR]
+        dat_families = set(families_titled(mame, game))
+        for emu, dat in dats.items():
+            if emu != DEFAULT_EMULATOR:
+                dat_families |= fbneo_only_families_titled(mame, dat, game)
     except Exception:
         return [], set()
     return _match_tuned(conn, dat_families, dat_families)

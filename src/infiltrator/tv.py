@@ -30,6 +30,7 @@ from infiltrator.shelf import (
     current_shelf,
     fill_demo_shelf,
     fill_shelf,
+    rotate_if_due,
     settle_emulators,
     stand_ins,
 )
@@ -199,15 +200,25 @@ def tell_romm(
 
 
 def top_up(settings: Settings, conn: sqlite3.Connection, who: Persona) -> None:
-    """Settle the TV shelf's emulators, then fill its empty slots.
+    """Settle the TV shelf's emulators, fill empty slots, and rotate if scheduled and due.
 
-    During a demo, only games new since it began may fill a slot.
+    During a demo, only games new since it began may fill a slot, and scheduled rotation waits.
     """
     shown = shown_emulators(settings)
     settle_emulators(conn, who, shown, budget=settings.budget)
     since = demo_since(conn)
     if since is None:
         fill_shelf(conn, who, settings.shelf_size, emulators=shown, budget=settings.budget)
+        if settings.rotate_days is not None:
+            rotate_if_due(
+                conn,
+                who,
+                settings.shelf_size,
+                settings.rotate_days,
+                settings.rotate_count,
+                emulators=shown,
+                budget=settings.budget,
+            )
     else:
         arrived = arrived_keys_since(conn, shown, since)
         fill_demo_shelf(

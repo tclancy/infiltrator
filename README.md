@@ -7,8 +7,9 @@ Named for the C64 game and its hero, Johnny "Jimbo Baby" McGibbits: slip into th
 make it work, sneak back out.
 
 Status: shelf brain, RomM publishing (shelf as a collection), per-game FBNeo switching,
-FBNeo-only games, rolling-window demos, named drop/add, and shelf budgets are implemented.
-See `docs/superpowers/`.
+FBNeo-only games (with or without a MAME family), rolling-window demos, named drop/add,
+shelf budgets, scheduled rotation, `.rar` archive support, and curated accessibility tags
+are implemented. See `docs/superpowers/`.
 
 Infiltrator never downloads, links to or ships ROMs. It only handles files you already have.
 
@@ -34,6 +35,9 @@ metadata_dir = "~/infiltrator/metadata"
 shelf_size = 8                          # 6 to 12
 max_game_mb = 64                        # no game bigger than this goes on a shelf
 shelf_budget_mb = 250                   # nor may one shelf's games total more than this
+# Optional: scheduled sommelier rotation (unset means manual only).
+# rotate_days = 7                       # swap rotate_count games every N days on the TV persona
+# rotate_count = 1                      # how many games to swap per scheduled rotation
 
 # Optional: publish the library to RomM and keep the TV's shelf as a collection (see "The TV").
 shelf_dir = "/mnt/samsungusb/games/romm/library/roms/mame"
@@ -103,6 +107,7 @@ infiltrator shelf build tom       # pick the shelf
 infiltrator shelf show tom
 infiltrator shelf size tom        # what the shelf costs the TV, game by game, against the budget
 infiltrator shelf rotate tom      # the sommelier: swap the longest-shelved game for a fresh one
+infiltrator shelf rotate --due    # rotate the TV persona's shelf only if rotate_days have passed
 infiltrator shelf drop tom "Title"  # take a game off the shelf and keep it off until you add it back
 infiltrator shelf drops tom       # list the games taken off this persona's shelf
 infiltrator shelf add tom "Title"   # put a game on the shelf; on a full shelf the longest-shelved makes room
@@ -119,10 +124,15 @@ infiltrator tune set "Puzzle Bobble 2" --device sabrina --settings 'FBNeo revisi
                                   # a game whose zip suits FBNeo only (the sieve holds it): this builds and shows it
 infiltrator tune list             # list tuned games and games switched to another emulator
 infiltrator tune rm "Heavy Barrel"  # remove control tuning and emulator override (or pass --device)
+infiltrator a11y tags             # list the curated accessibility tags
+infiltrator a11y set "Pac-Man" --tag stick_only --note "4-way maze"
+infiltrator a11y set "Track & Field" --tag one_handed --no   # override a DAT heuristic
+infiltrator a11y list             # list curated accessibility tags
+infiltrator a11y rm "Pac-Man"     # remove curated accessibility tags
 infiltrator rescan                # rebuild the game list from the library
 ```
 
-Add `--verbose` to `sieve`, `play`, `shelf drops`, `issue list`, `tune list` or `tune rm` to see the nerd stuff.
+Add `--verbose` to `sieve`, `play`, `shelf drops`, `issue list`, `tune list`, `tune rm` or `a11y list` to see the nerd stuff.
 
 **The TV.** With `shelf_dir` and `bios_dir` set, once you `play` a persona, RomM's folders
 hold the whole verified library: every verified set of each emulator that has folders is
@@ -197,8 +207,9 @@ their library file's date.
 - broken or fake arcade files;
 - executables.
 
-Everything else is left alone: other systems' games, music, and `.rar` files (not supported
-yet). If the folder looks like it's still downloading, it does nothing, says
+Everything else is left alone: other systems' games, music, and unreadable archives.
+`.rar` archives are unpacked when `unrar`, `unar`, `bsdtar`, or `7z` is on `PATH` (and left
+alone if none is installed). If the folder looks like it's still downloading, it does nothing, says
 `Try again later!` and exits 75, so a scheduler can tell "not yet" from "broken".
 
 ## Development

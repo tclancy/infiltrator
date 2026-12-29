@@ -9,6 +9,7 @@ all versions at once scrambles exactly those sets.
 
 import re
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -104,12 +105,26 @@ def _nplayers(path: Path) -> dict[str, str]:
     return {k: v for k, v in values.items() if v not in UNKNOWN_PLAYERS}
 
 
-def load_metadata(metadata_dir: Path, dat: Dat) -> dict[str, SetMeta]:
-    renames = parse_renames(metadata_dir / "renameSET.ini", set(dat.games))
-    catver = _catver(metadata_dir / "catver.ini")
-    languages = _languages(metadata_dir / "languages.ini")
-    tiers = _bestgames(metadata_dir / "bestgames.ini")
-    players = _nplayers(metadata_dir / "nplayers.ini")
+def _load_tables(metadata_dir: Path):
+    return (
+        _catver(metadata_dir / "catver.ini"),
+        _languages(metadata_dir / "languages.ini"),
+        _bestgames(metadata_dir / "bestgames.ini"),
+        _nplayers(metadata_dir / "nplayers.ini"),
+    )
+
+
+def _build_meta(
+    dat: Dat,
+    tables: tuple[
+        dict[str, tuple[str, bool]],
+        dict[str, str],
+        dict[str, int],
+        dict[str, str],
+    ],
+    renames: Mapping[str, str],
+) -> dict[str, SetMeta]:
+    catver, languages, tiers, players = tables
 
     def entry(key: str) -> SetMeta:
         genre, mature = catver.get(key, (None, None))
@@ -136,3 +151,13 @@ def load_metadata(metadata_dir: Path, dat: Dat) -> dict[str, SetMeta]:
             quality_tier=first(family, "quality_tier"),
         )
     return result
+
+
+def load_metadata(metadata_dir: Path, dat: Dat) -> dict[str, SetMeta]:
+    renames = parse_renames(metadata_dir / "renameSET.ini", set(dat.games))
+    return _build_meta(dat, _load_tables(metadata_dir), renames)
+
+
+def load_direct_metadata(metadata_dir: Path, dat: Dat) -> dict[str, SetMeta]:
+    """Metadata keyed directly by a DAT's own set names (e.g. FBNeo's modern MAME names)."""
+    return _build_meta(dat, _load_tables(metadata_dir), {})
