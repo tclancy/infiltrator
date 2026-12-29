@@ -9,8 +9,10 @@ import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
 
+from infiltrator.catalogue.arrivals import arrived_keys_since
 from infiltrator.catalogue.games import library_sets
 from infiltrator.catalogue.tv import (
+    demo_since,
     romm_pending,
     romm_shelf,
     set_romm_pending,
@@ -21,9 +23,16 @@ from infiltrator.config import Settings
 from infiltrator.dat import DEFAULT_EMULATOR, FBNEO
 from infiltrator.library import emulator_dir
 from infiltrator.names import Key
+from infiltrator.personas import Persona, load_persona
 from infiltrator.publish import PublishResult, Target, check_folders, locked, publish_all
 from infiltrator.romm import RommClient, RommError
-from infiltrator.shelf import current_shelf, stand_ins
+from infiltrator.shelf import (
+    current_shelf,
+    fill_demo_shelf,
+    fill_shelf,
+    settle_emulators,
+    stand_ins,
+)
 
 Folders = tuple[Path, Path]  # (games, BIOS sets)
 
@@ -187,3 +196,34 @@ def tell_romm(
         raise failures[0]
     sync_collection(settings, conn, client)
     set_romm_pending(conn, False)
+
+
+def top_up(settings: Settings, conn: sqlite3.Connection, who: Persona) -> None:
+    """Settle the TV shelf's emulators, then fill its empty slots.
+
+    During a demo, only games new since it began may fill a slot.
+    """
+    shown = shown_emulators(settings)
+    settle_emulators(conn, who, shown, budget=settings.budget)
+    since = demo_since(conn)
+    if since is None:
+        fill_shelf(conn, who, settings.shelf_size, emulators=shown, budget=settings.budget)
+    else:
+        arrived = arrived_keys_since(conn, shown, since)
+        fill_demo_shelf(
+            conn, who, settings.shelf_size, arrived, emulators=shown, budget=settings.budget
+        )
+
+
+def sync_tv(settings: Settings, conn: sqlite3.Connection) -> None:
+    """Fill the TV shelf's empty slots, publish it, and tell RomM anything it missed.
+
+    Every sieve runs this, new games or not, so a publish or a RomM call that
+    failed last time is retried until the TV matches the shelf.
+    """
+    persona = tv_persona(conn)
+    if persona is None:
+        return
+    top_up(settings, conn, load_persona(conn, persona))
+    publish_tv(settings, conn)
+    tell_romm(settings, conn)
