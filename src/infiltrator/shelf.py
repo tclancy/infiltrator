@@ -19,6 +19,7 @@ import sqlite3
 from collections import defaultdict
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 
 from infiltrator.catalogue import utcnow
 from infiltrator.catalogue.games import family_titles
@@ -221,6 +222,51 @@ def _log_move(
     )
 
 
+def _record_rotation(conn: sqlite3.Connection, persona: str, at: str) -> None:
+    with conn:
+        conn.execute(
+            "INSERT INTO shelf_rotations (persona, last_rotated_at) VALUES (?, ?) "
+            "ON CONFLICT(persona) DO UPDATE SET last_rotated_at = excluded.last_rotated_at",
+            (persona, at),
+        )
+
+
+def last_rotated_at(conn: sqlite3.Connection, persona: str) -> str | None:
+    """When this persona's shelf was last rotated or built; falls back to newest shelf entry."""
+    row = conn.execute(
+        "SELECT last_rotated_at FROM shelf_rotations WHERE persona = ?", (persona,)
+    ).fetchone()
+    if row is not None:
+        return row["last_rotated_at"]
+    placed = conn.execute(
+        "SELECT MAX(placed_at) AS at FROM shelf WHERE persona = ?", (persona,)
+    ).fetchone()
+    return placed["at"] if placed else None
+
+
+def next_rotation_at(conn: sqlite3.Connection, persona: str, rotate_days: int) -> datetime | None:
+    """When the next scheduled rotation is due (UTC), or None if the shelf is empty."""
+    if not current_shelf(conn, persona):
+        return None
+    last = last_rotated_at(conn, persona)
+    if last is None:
+        return None
+    return datetime.fromisoformat(last).astimezone(UTC) + timedelta(days=rotate_days)
+
+
+def rotation_due(
+    conn: sqlite3.Connection,
+    persona: str,
+    rotate_days: int,
+    now: Callable[[], str] = utcnow,
+) -> bool:
+    """True when the shelf is non-empty and at least `rotate_days` have passed since last rotate."""
+    due_at = next_rotation_at(conn, persona, rotate_days)
+    if due_at is None:
+        return False
+    return datetime.fromisoformat(now()).astimezone(UTC) >= due_at
+
+
 def build_shelf(
     conn: sqlite3.Connection,
     p: Persona,
@@ -237,7 +283,10 @@ def build_shelf(
     else:
         chosen = musts + [g for g in ranked if not is_must_have(p, g["title"])]
     wanted = _affordable(conn, chosen, size, emulators, budget)
-    _replace_shelf(conn, p.name, wanted, now(), emulators)
+    at = now()
+    _replace_shelf(conn, p.name, wanted, at, emulators)
+    if wanted:
+        _record_rotation(conn, p.name, at)
     return _labels(wanted)
 
 
@@ -309,8 +358,27 @@ def rotate(
         return [], []
     retired = {key(g) for g in out}
     wanted = [key(g) for g in shelf if key(g) not in retired] + placed
-    _replace_shelf(conn, p.name, wanted, now(), emulators)
+    at = now()
+    _replace_shelf(conn, p.name, wanted, at, emulators)
+    _record_rotation(conn, p.name, at)
     return _labels([key(g) for g in out]), _labels(placed)
+
+
+def rotate_if_due(
+    conn: sqlite3.Connection,
+    p: Persona,
+    size: int,
+    rotate_days: int,
+    count: int = 1,
+    now: Callable[[], str] = utcnow,
+    emulators: Collection[str] = MAME_ONLY,
+    budget: Budget = DEFAULT_BUDGET,
+) -> tuple[list[str], list[str]]:
+    """Rotate when at least `rotate_days` have passed since the last build or rotation."""
+    at = now()
+    if not rotation_due(conn, p.name, rotate_days, now=lambda: at):
+        return [], []
+    return rotate(conn, p, size, count, now=lambda: at, emulators=emulators, budget=budget)
 
 
 def _fill(

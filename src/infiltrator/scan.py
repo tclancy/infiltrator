@@ -2,7 +2,10 @@
 
 import hashlib
 import io
+import itertools
 import os
+import shutil
+import subprocess
 import tempfile
 import zipfile
 import zlib
@@ -17,16 +20,27 @@ from infiltrator.dat import Dat
 from infiltrator.safety import has_executable_extension, has_executable_magic
 
 ARCHIVE_SUFFIXES = {".zip", ".7z", ".rar"}
+RAR_TOOLS = ("unrar", "unar", "bsdtar", "7z")
+RAR_TIMEOUT_SECONDS = 60
+
+
+class RarError(Exception):
+    """A .rar archive could not be extracted."""
+
+
 ARCHIVE_ERRORS = (
     zipfile.BadZipFile,
     py7zr.exceptions.ArchiveError,
     py7zr.exceptions.Bad7zFile,
     py7zr.exceptions.DecompressionBombError,
+    RarError,
     OSError,
     EOFError,
     ValueError,
 )
-Kind = Literal["zip", "7z", "loose", "executable", "unreadable", "rar", "symlink"]
+Kind = Literal[
+    "zip", "7z", "rar", "rar_unsupported", "loose", "executable", "unreadable", "symlink"
+]
 
 
 @dataclass(frozen=True)
@@ -103,6 +117,28 @@ def _zip_reader(opener: Callable[[], zipfile.ZipFile], member: str) -> Callable[
     return read
 
 
+def _nested_archive_chips(
+    known: Known, key: str, member: str, read_member: Callable[[], bytes]
+) -> tuple[list[Chip], bool]:
+    """Chips inside a nested archive, and whether it hides something foreign or unreadable."""
+    suffix = Path(member).suffix.lower()
+    try:
+        if suffix == ".zip":
+            return _zip_chips(known, lambda: zipfile.ZipFile(io.BytesIO(read_member())))
+        if suffix == ".7z":
+            return _sevenzip_chips(known, key, read_member), False
+        if suffix == ".rar":
+            if rar_extractor() is None:
+                return [], True
+            return _rar_chips(known, key, read_member)
+    except (*ARCHIVE_ERRORS,):
+        return [], True
+    return [], True
+
+
+_NESTED_KEY_COUNTER = itertools.count(1)
+
+
 def _nested_chips(
     known: Known, outer: Callable[[], zipfile.ZipFile], member: str
 ) -> tuple[list[Chip], bool]:
@@ -112,18 +148,108 @@ def _nested_chips(
         with outer() as zf:
             return zf.read(member)
 
-    suffix = Path(member).suffix.lower()
-    try:
-        if suffix == ".zip":
-            return _zip_chips(known, lambda: zipfile.ZipFile(io.BytesIO(member_bytes())))
-        if suffix == ".7z":
-            return _sevenzip_chips(known, f"{id(outer)}:{member}", member_bytes), False
-    except (*ARCHIVE_ERRORS,):
-        return [], True
-    return [], True  # .rar: can't look inside, so it's foreign
+    return _nested_archive_chips(
+        known, f"nested-{next(_NESTED_KEY_COUNTER)}:{member}", member, member_bytes
+    )
 
 
 _SEVENZIP_CACHE: dict[str, dict[str, bytes]] = {}
+_RAR_CACHE: dict[str, dict[str, bytes]] = {}
+
+
+def rar_extractor() -> tuple[str, str] | None:
+    """First available external tool that can unpack .rar files, as (name, executable path)."""
+    for name in RAR_TOOLS:
+        exe = shutil.which(name)
+        if exe is not None:
+            return name, exe
+    return None
+
+
+def _rar_command(tool: str, exe: str, archive: Path, dest: Path) -> list[str]:
+    if tool == "unrar":
+        return [exe, "x", "-p-", "-o+", "-idq", "--", str(archive), f"{dest}{os.sep}"]
+    if tool == "unar":
+        return [exe, "-q", "-f", "-D", "-p", "", "-o", str(dest), str(archive)]
+    if tool == "7z":
+        return [exe, "x", "-p", "-y", f"-o{dest}", "--", str(archive)]
+    if tool == "bsdtar":
+        return [exe, "-xf", str(archive), "-C", str(dest)]
+    raise RarError(f"unsupported rar tool: {tool}")
+
+
+def _extract_rar(archive: Path, dest: Path) -> None:
+    found = rar_extractor()
+    if found is None:
+        raise RarError("no rar extractor installed")
+    cmd = _rar_command(*found, archive, dest)
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=RAR_TIMEOUT_SECONDS,
+        )
+    except (subprocess.TimeoutExpired, OSError) as err:
+        raise RarError(str(err)) from err
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RarError(detail or f"{found[0]} exited {proc.returncode}")
+
+
+def _rar_members(key: str, read_archive: Callable[[], bytes | Path]) -> dict[str, bytes]:
+    """Extract a .rar once per run via an installed tool; symlinks and escapes are skipped."""
+    if key not in _RAR_CACHE:
+        if len(_RAR_CACHE) >= 8:
+            _RAR_CACHE.pop(next(iter(_RAR_CACHE)))
+        source = read_archive()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dest = tmp_path / "out"
+            dest.mkdir()
+            if isinstance(source, Path):
+                archive_path = source.resolve()
+            else:
+                archive_path = tmp_path / "nested.rar"
+                archive_path.write_bytes(source)
+            _extract_rar(archive_path, dest)
+            dest_root = dest.resolve()
+            _RAR_CACHE[key] = {
+                str(f.relative_to(dest)): f.read_bytes()
+                for f in sorted(dest.rglob("*"))
+                if f.is_file() and not f.is_symlink() and f.resolve().is_relative_to(dest_root)
+            }
+    return _RAR_CACHE[key]
+
+
+def _rar_reader(
+    key: str, read_archive: Callable[[], bytes | Path], member: str
+) -> Callable[[], bytes]:
+    def read() -> bytes:
+        return _rar_members(key, read_archive)[member]
+
+    return read
+
+
+def _rar_chips(
+    known: Known, key: str, read_archive: Callable[[], bytes | Path]
+) -> tuple[list[Chip], bool]:
+    chips: list[Chip] = []
+    nested_foreign = False
+    for name, data in _rar_members(key, read_archive).items():
+        if Path(name).suffix.lower() in ARCHIVE_SUFFIXES:
+            inner, foreign = _nested_archive_chips(
+                known, f"{key}:{name}", name, _rar_reader(key, read_archive, name)
+            )
+            chips.extend(inner)
+            nested_foreign = nested_foreign or foreign or not inner
+            continue
+        if len(data) not in known.sizes:
+            continue
+        chip = fingerprint(data, _rar_reader(key, read_archive, name))
+        if known.knows(chip):
+            chips.append(chip)
+    return chips, nested_foreign
 
 
 def _sevenzip_members(key: str, read_archive: Callable[[], bytes | Path]) -> dict[str, bytes]:
@@ -171,7 +297,7 @@ def _loose_chip(known: Known, path: Path) -> list[Chip]:
     return [chip] if known.knows(chip) else []
 
 
-DISGUISES = {"", ".zip", ".7z"}  # where executable magic bytes mean malware, not chance
+DISGUISES = {"", ".zip", ".7z", ".rar"}  # where executable magic bytes mean malware, not chance
 
 
 def _scan_file(known: Known, path: Path) -> Source:
@@ -188,10 +314,13 @@ def _scan_file(known: Known, path: Path) -> Source:
             return Source(path, "zip", chips, foreign)
         if suffix == ".7z":
             return Source(path, "7z", _sevenzip_chips(known, str(path), lambda: path))
+        if suffix == ".rar":
+            if rar_extractor() is None:
+                return Source(path, "rar_unsupported")
+            chips, foreign = _rar_chips(known, str(path), lambda: path)
+            return Source(path, "rar", chips, foreign)
     except ARCHIVE_ERRORS:
         return Source(path, "unreadable")
-    if suffix == ".rar":
-        return Source(path, "rar")
     return Source(path, "loose", _loose_chip(known, path))
 
 
@@ -205,6 +334,7 @@ def scan_file(known: Known, path: Path) -> Source:
 def scan(drop: Path, dats: Mapping[str, Dat]) -> list[Source]:
     """Every file in the drop folder, with the chips in it that any of these DATs lists."""
     _SEVENZIP_CACHE.clear()
+    _RAR_CACHE.clear()
     known = Known.of(dats.values())
     sources = []
     for dirpath, _dirnames, filenames in os.walk(drop, followlinks=False):
@@ -222,7 +352,7 @@ def is_judged(source: Source, dats: Mapping[str, Dat]) -> bool:
     """
     if source.kind == "executable":
         return True
-    if source.kind in ("rar", "symlink", "unreadable") or source.nested_foreign:
+    if source.kind in ("rar_unsupported", "symlink", "unreadable") or source.nested_foreign:
         return False
     named_like_set = source.path.suffix.lower() in ARCHIVE_SUFFIXES and any(
         source.path.stem in dat.games for dat in dats.values()

@@ -10,9 +10,16 @@ import click
 import typer
 
 from infiltrator.catalogue import connect
+from infiltrator.catalogue.a11y import (
+    A11Y_TAGS,
+    delete_a11y_tag,
+    list_a11y_tags,
+    normalize_tag,
+    set_a11y_tag,
+)
 from infiltrator.catalogue.arrivals import arrived_keys_since, window_start
 from infiltrator.catalogue.emulators import choose_emulator, remove_emulator_choice
-from infiltrator.catalogue.games import library_counts
+from infiltrator.catalogue.games import family_titles, library_counts
 from infiltrator.catalogue.issues import list_issues, log_issue, open_issue_keys, resolve_issue
 from infiltrator.catalogue.tuning import delete_tuning, set_tuning
 from infiltrator.catalogue.tv import (
@@ -57,6 +64,7 @@ from infiltrator.personas import (
     save_persona,
 )
 from infiltrator.safety import DropFolderBusy
+from infiltrator.scan import rar_extractor
 from infiltrator.shelf import (
     add,
     build_shelf,
@@ -65,7 +73,9 @@ from infiltrator.shelf import (
     drop,
     dropped_games,
     fill_shelf,
+    next_rotation_at,
     rotate,
+    rotation_due,
     settle_emulators,
 )
 from infiltrator.sieve import SieveReport, run_sieve
@@ -84,10 +94,12 @@ persona_app = typer.Typer(help="Who's playing.", no_args_is_help=True)
 shelf_app = typer.Typer(help="What's on the shelf.", no_args_is_help=True)
 issue_app = typer.Typer(help="Note a game that misbehaved.", no_args_is_help=True)
 tune_app = typer.Typer(help="Save what it took to make a game play right.", no_args_is_help=True)
+a11y_app = typer.Typer(help="Curate accessibility tags for games.", no_args_is_help=True)
 app.add_typer(persona_app, name="persona")
 app.add_typer(shelf_app, name="shelf")
 app.add_typer(issue_app, name="issue")
 app.add_typer(tune_app, name="tune")
+app.add_typer(a11y_app, name="a11y")
 
 TRY_AGAIN = "Try again later!"
 BUSY_EXIT = 75  # EX_TEMPFAIL: still copying in; the service treats it as success
@@ -198,7 +210,10 @@ def _echo_sieved(dats: Mapping[str, Dat], report: SieveReport, verbose: bool) ->
         typer.echo("Nothing new.")
     rars = [p for p in report.left_alone if p.suffix.lower() == ".rar"]
     if rars:
-        typer.echo(f"Left alone: {len(rars)} .rar file(s), not supported yet.")
+        if rar_extractor() is None:
+            typer.echo(f"Left alone: {len(rars)} .rar file(s), no rar extractor installed.")
+        else:
+            typer.echo(f"Left alone: {len(rars)} .rar file(s).")
     if verbose:
         _echo_sieve_details(report)
 
@@ -301,6 +316,26 @@ def _echo_shelf_budgets(settings: Settings, conn: sqlite3.Connection, on_tv: str
         typer.echo(f"  {label.ljust(width)}  {slots}  {human(book.total)} of {budget}")
 
 
+def _rotate_status(
+    settings: Settings, conn: sqlite3.Connection, on_tv: str | None, since: str | None
+) -> str | None:
+    if settings.rotate_days is None:
+        return None
+    days = "1 day" if settings.rotate_days == 1 else f"{settings.rotate_days} days"
+    count = f", {settings.rotate_count} at a time" if settings.rotate_count > 1 else ""
+    base = f"every {days}{count}"
+    if on_tv is None:
+        return base
+    if since is not None:
+        return f"{base} (paused during demo)"
+    due_at = next_rotation_at(conn, on_tv, settings.rotate_days)
+    if due_at is None:
+        return f"{base} (shelf empty)"
+    if datetime.now(UTC) >= due_at:
+        return f"{base} (due now)"
+    return f"{base} (next {_format_utc(due_at.isoformat())})"
+
+
 @app.command()
 def status() -> None:
     """Show who's on the TV, demo mode, RomM sync, library counts, and shelf budgets."""
@@ -311,6 +346,9 @@ def status() -> None:
     typer.echo(f"TV: {on_tv or 'none'}")
     typer.echo(f"Demo: {'active since ' + _format_utc(since) if since else 'off'}")
     typer.echo(f"RomM: {_romm_status(settings, romm_pending(conn))}")
+    rot = _rotate_status(settings, conn, on_tv, since)
+    if rot is not None:
+        typer.echo(f"Rotate: {rot}")
     _echo_library_counts(conn)
     _echo_shelf_budgets(settings, conn, on_tv)
 
@@ -322,6 +360,21 @@ def _parse_language(value: str) -> str | None:
 
 def _parse_must_haves(value: str) -> tuple[str, ...]:
     return tuple(t.strip() for t in value.split(",") if t.strip())
+
+
+def _parse_a11y_tags(value: str) -> frozenset[str]:
+    cleaned = value.strip()
+    if not cleaned or cleaned.lower() == "none":
+        return frozenset()
+    tags = []
+    for raw in cleaned.split(","):
+        if not raw.strip():
+            continue
+        try:
+            tags.append(normalize_tag(raw))
+        except ValueError as err:
+            raise typer.BadParameter(str(err), param_hint="--a11y") from err
+    return frozenset(tags)
 
 
 def _input_choice_for(controls: frozenset[str]) -> int:
@@ -387,6 +440,7 @@ def _prompt_persona(name: str, current: Persona | None = None) -> Persona:
         players=players,
         controls=controls,
         one_handed=one_handed,
+        a11y_tags=current.a11y_tags if current is not None else frozenset(),
         must_haves=must_haves,
     )
 
@@ -415,6 +469,8 @@ def persona_show(name: str) -> None:
     typer.echo(f"Players: {who.players}")
     typer.echo(f"Controls: {_format_controls(who.controls)}")
     typer.echo(f"One-handed: {'yes' if who.one_handed else 'no'}")
+    if who.a11y_tags:
+        typer.echo(f"Accessibility: {', '.join(sorted(who.a11y_tags))}")
     typer.echo(f"Must-haves: {', '.join(who.must_haves) if who.must_haves else 'none'}")
 
 
@@ -437,6 +493,13 @@ def persona_edit(
         bool | None,
         typer.Option("--one-handed/--no-one-handed", help="One hand or one button only."),
     ] = None,
+    a11y: Annotated[
+        str | None,
+        typer.Option(
+            "--a11y",
+            help="Required accessibility tags, comma-separated (empty or 'none' to clear).",
+        ),
+    ] = None,
     must_haves: Annotated[
         str | None,
         typer.Option("--must-haves", help="Favourite games, comma-separated (empty to clear)."),
@@ -445,7 +508,7 @@ def persona_edit(
     """Update a persona's answers, interactively or with options."""
     conn = _db(_settings())
     who = _persona(conn, name)
-    options = (language, mature, players, controls, one_handed, must_haves)
+    options = (language, mature, players, controls, one_handed, a11y, must_haves)
     if all(opt is None for opt in options):
         updated = _prompt_persona(name, current=who)
     else:
@@ -456,6 +519,7 @@ def persona_edit(
             players=who.players if players is None else players,
             controls=who.controls if controls is None else CONTROLS_BY_NAME[controls],
             one_handed=who.one_handed if one_handed is None else one_handed,
+            a11y_tags=who.a11y_tags if a11y is None else _parse_a11y_tags(a11y),
             must_haves=who.must_haves if must_haves is None else _parse_must_haves(must_haves),
         )
     save_persona(conn, updated)
@@ -616,17 +680,52 @@ def shelf_build(persona: str, verbose: Verbose = False) -> None:
     shelf_show(persona)
 
 
+def _resolve_rotate_persona(conn: sqlite3.Connection, persona: str | None) -> Persona:
+    if persona is not None:
+        return _persona(conn, persona)
+    on_tv = tv_persona(conn)
+    if on_tv is None:
+        typer.echo("No one is on the TV yet. Name a persona or run: infiltrator play <persona>")
+        raise typer.Exit(1)
+    return _persona(conn, on_tv)
+
+
 @shelf_app.command("rotate")
 def shelf_rotate(
-    persona: str, count: Annotated[int, typer.Option(min=1)] = 1, verbose: Verbose = False
+    persona: Annotated[
+        str | None, typer.Argument(help="Persona to rotate (defaults to who's on the TV).")
+    ] = None,
+    count: Annotated[int | None, typer.Option(min=1)] = None,
+    due: Annotated[
+        bool, typer.Option("--due", help="Only rotate when the schedule says it's time.")
+    ] = False,
+    every_days: Annotated[
+        int | None,
+        typer.Option("--every-days", min=1, help="With --due: days between rotations."),
+    ] = None,
+    verbose: Verbose = False,
 ) -> None:
     """Swap the longest-shelved games for fresh ones."""
+    if every_days is not None and not due:
+        raise typer.BadParameter("goes with --due.", param_hint="--every-days")
     settings = _settings()
     conn = _db(settings)
-    who = _persona(conn, persona)
+    who = _resolve_rotate_persona(conn, persona)
+    rotate_count = settings.rotate_count if count is None else count
+    if due:
+        days = settings.rotate_days if every_days is None else every_days
+        if days is None:
+            typer.echo("No rotation schedule set. Set rotate_days in config or pass --every-days.")
+            raise typer.Exit(1)
+        if tv_persona(conn) == who.name and demo_since(conn) is not None:
+            typer.echo("Demo mode is active; skipping scheduled rotation.")
+            return
+        if not rotation_due(conn, who.name, days):
+            typer.echo("Not due yet.")
+            return
     with _changing_shelf(settings, conn, who, verbose=verbose) as shown:
         out, incoming = rotate(
-            conn, who, settings.shelf_size, count, emulators=shown, budget=settings.budget
+            conn, who, settings.shelf_size, rotate_count, emulators=shown, budget=settings.budget
         )
     if not incoming:
         typer.echo("Nothing new to rotate in.")
@@ -759,7 +858,15 @@ def tune_set(
         typer.echo(refusal)
         raise typer.Exit(1)
     set_name = set_for_title(conn, game)
-    family = family_of(conn, set_name) if set_name else family_held_for(config, game, emulator)
+    if set_name:
+        family: str | None = family_of(conn, set_name)
+    else:
+        chosen = choosable_for_title(conn, game)
+        family = (
+            family_of(conn, chosen[1], chosen[0])
+            if chosen is not None
+            else family_held_for(config, game, emulator)
+        )
     if family is None:
         typer.echo(f"Couldn't find {game}.")
         raise typer.Exit(1)
@@ -823,3 +930,112 @@ def tune_rm(
     typer.echo("Removed.")
     if removed_emulator and tv_persona(conn) is not None:
         _sync_tv_or_shrug(config, conn, verbose)
+
+
+def _a11y_family(
+    conn: sqlite3.Connection, game: str, *, allow_existing: bool = False
+) -> str | None:
+    chosen = choosable_for_title(conn, game)
+    if chosen is not None:
+        return family_of(conn, chosen[1], chosen[0])
+    row = conn.execute(
+        "SELECT family FROM games WHERE title = ? COLLATE NOCASE "
+        "OR set_name = ? COLLATE NOCASE OR family = ? COLLATE NOCASE "
+        "ORDER BY is_bios, emulator != ?, set_name LIMIT 1",
+        (game, game, game, DEFAULT_EMULATOR),
+    ).fetchone()
+    if row is not None:
+        return row["family"]
+    if allow_existing:
+        tagged = conn.execute(
+            "SELECT family FROM a11y_tags WHERE family = ? COLLATE NOCASE LIMIT 1", (game,)
+        ).fetchone()
+        if tagged is not None:
+            return tagged["family"]
+    return None
+
+
+@a11y_app.command("tags")
+def a11y_tags_cmd() -> None:
+    """List the available accessibility tags."""
+    width = max(len(name) for name in A11Y_TAGS)
+    for name, desc in A11Y_TAGS.items():
+        typer.echo(f"{name.ljust(width)}  {desc}")
+
+
+@a11y_app.command("set")
+def a11y_set(
+    game: str,
+    tag: Annotated[str, typer.Option(help="Accessibility tag (see 'infiltrator a11y tags').")],
+    allowed: Annotated[
+        bool,
+        typer.Option("--yes/--no", help="Confirm (--yes) or deny (--no, overrides DAT)."),
+    ] = True,
+    note: Annotated[str, typer.Option(help="Optional note explaining why.")] = "",
+) -> None:
+    """Curate an accessibility tag for a game."""
+    try:
+        normalized = normalize_tag(tag)
+    except ValueError as err:
+        typer.echo(str(err))
+        raise typer.Exit(1) from err
+    conn = _db(_settings())
+    family = _a11y_family(conn, game)
+    if family is None:
+        typer.echo(f"Couldn't find {game}.")
+        raise typer.Exit(1)
+    set_a11y_tag(conn, family, normalized, allowed=allowed, note=note)
+    typer.echo("Saved.")
+
+
+@a11y_app.command("list")
+def a11y_list(
+    game: Annotated[str | None, typer.Option(help="Only tags for this game.")] = None,
+    tag: Annotated[str | None, typer.Option(help="Only entries for this tag.")] = None,
+    verbose: Verbose = False,
+) -> None:
+    """List curated accessibility tags."""
+    conn = _db(_settings())
+    family = None
+    if game is not None:
+        family = _a11y_family(conn, game, allow_existing=True)
+        if family is None:
+            typer.echo(f"Couldn't find {game}.")
+            raise typer.Exit(1)
+    try:
+        rows = list_a11y_tags(conn, family=family, tag=tag)
+    except ValueError as err:
+        typer.echo(str(err))
+        raise typer.Exit(1) from err
+    if not rows:
+        typer.echo("No curated accessibility tags.")
+        return
+    titles = family_titles(conn)
+    for row in rows:
+        name = titles.get(row["family"], row["family"])
+        extra = f" [{row['family']}]" if verbose else ""
+        verdict = "yes" if row["allowed"] else "no"
+        note = f" — {row['note']}" if row["note"] else ""
+        typer.echo(f"{name}{extra}: {row['tag']} ({verdict}){note}")
+
+
+@a11y_app.command("rm")
+def a11y_rm(
+    game: str,
+    tag: Annotated[str | None, typer.Option(help="Remove only this tag.")] = None,
+) -> None:
+    """Remove curated accessibility tags for a game."""
+    conn = _db(_settings())
+    family = _a11y_family(conn, game, allow_existing=True)
+    if family is None:
+        typer.echo(f"Couldn't find {game}.")
+        raise typer.Exit(1)
+    try:
+        removed = delete_a11y_tag(conn, family, tag=tag)
+    except ValueError as err:
+        typer.echo(str(err))
+        raise typer.Exit(1) from err
+    if removed == 0:
+        typer.echo(f"No curated accessibility tags for {game}.")
+        raise typer.Exit(1)
+    typer.echo("Removed.")

@@ -2,14 +2,17 @@
 
 import json
 import sqlite3
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from typing import Literal
 
+from infiltrator.catalogue.a11y import a11y_overrides, effective_a11y_tags
 from infiltrator.catalogue.tuning import tuned_sets
 from infiltrator.catalogue.tv import tv_persona
 from infiltrator.dat import DEFAULT_EMULATOR
 
-GAMEPAD = frozenset({"joy4way", "joy8way", "doublejoy4way", "doublejoy8way", "stick"})
+_LEGACY_GAMEPAD = frozenset({"joy4way", "joy8way", "doublejoy4way", "doublejoy8way", "stick"})
+GAMEPAD = _LEGACY_GAMEPAD | {"only_buttons"}
 SPINNERS = frozenset({"dial", "trackball", "paddle"})
 LIGHT_GUN = frozenset({"lightgun"})
 
@@ -26,12 +29,17 @@ class Persona:
     players: Literal["solo", "together", "any"] = "any"
     controls: frozenset[str] = GAMEPAD
     one_handed: bool = False
+    a11y_tags: frozenset[str] = field(default_factory=frozenset)
     must_haves: tuple[str, ...] = field(default=())
 
 
 def save_persona(conn: sqlite3.Connection, p: Persona) -> None:
     data = asdict(p)
     data["controls"] = sorted(p.controls)
+    if p.a11y_tags:
+        data["a11y_tags"] = sorted(p.a11y_tags)
+    else:
+        data.pop("a11y_tags")
     data.pop("must_haves")
     data.pop("name")
     with conn:
@@ -47,12 +55,19 @@ def save_persona(conn: sqlite3.Connection, p: Persona) -> None:
         )
 
 
+def _normalize_controls(controls: Iterable[str]) -> frozenset[str]:
+    """Upgrade pre-existing gamepad control sets saved before `only_buttons` was added."""
+    found = frozenset(controls)
+    return found | GAMEPAD if found >= _LEGACY_GAMEPAD else found
+
+
 def load_persona(conn: sqlite3.Connection, name: str) -> Persona:
     found = conn.execute("SELECT data FROM personas WHERE name = ?", (name,)).fetchone()
     if found is None:
         raise KeyError(name)
     data = json.loads(found["data"])
-    data["controls"] = frozenset(data["controls"])
+    data["controls"] = _normalize_controls(data["controls"])
+    data["a11y_tags"] = frozenset(data.get("a11y_tags", ()))
     titles = conn.execute(
         "SELECT title FROM must_haves WHERE persona = ? ORDER BY title", (name,)
     ).fetchall()
@@ -89,7 +104,12 @@ def _tuned_as(game: sqlite3.Row) -> str:
     return game["set_name"] if game["emulator"] == DEFAULT_EMULATOR else game["family"]
 
 
-def _playable(p: Persona, game: sqlite3.Row, tuned: set[str]) -> bool:
+def _playable(
+    p: Persona,
+    game: sqlite3.Row,
+    tuned: set[str],
+    overrides: Mapping[str, Mapping[str, bool]],
+) -> bool:
     """Controls and the body: no must-have can override these.
 
     A game with saved control tuning counts as playable whatever its listed
@@ -97,7 +117,10 @@ def _playable(p: Persona, game: sqlite3.Row, tuned: set[str]) -> bool:
     """
     if game["control"] not in p.controls and _tuned_as(game) not in tuned:
         return False
-    return not p.one_handed or bool(game["a11y_one_button"])
+    needed = set(p.a11y_tags)
+    if p.one_handed:
+        needed.add("one_handed")
+    return not needed or needed <= effective_a11y_tags(game, overrides)
 
 
 def _players_ok(p: Persona, players: str | None) -> bool:
@@ -140,12 +163,13 @@ def eligible(conn: sqlite3.Connection, p: Persona, ignore_drops: bool = False) -
     # the MAME game's title and play columns, is the one the game is chosen as.
     games = conn.execute(CHOOSABLE, {"mame": DEFAULT_EMULATOR}).fetchall()
     tuned = tuned_sets(conn, DEFAULT_EMULATOR)
+    overrides = a11y_overrides(conn)
     dropped = set() if ignore_drops else _dropped_families(conn, p.name)
     return [
         g
         for g in games
         if g["family"] not in dropped
-        and _playable(p, g, tuned)
+        and _playable(p, g, tuned, overrides)
         and _players_ok(p, g["players"])
         and (is_must_have(p, g["title"]) or _suitable(p, g))
     ]

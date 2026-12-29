@@ -10,10 +10,15 @@ from infiltrator.dat import DEFAULT_EMULATOR, FBNEO, IS_BIOS, Dat
 from infiltrator.dats import Wanted, load_dats, wanted_for
 from infiltrator.library import emulator_dir, move_flat_library
 from infiltrator.lookup import on_emulator
-from infiltrator.metadata import load_metadata
+from infiltrator.metadata import load_direct_metadata, load_metadata
 from infiltrator.rebuild import bios_ready
 from infiltrator.sieve import rebuild_library, run_sieve
-from infiltrator.standins import families_titled, standins
+from infiltrator.standins import (
+    families_titled,
+    fbneo_only_families_titled,
+    sets_for_family,
+    standins,
+)
 from infiltrator.tv import sync_tv
 
 
@@ -23,10 +28,14 @@ def wanted_sets(dats: Mapping[str, Dat], conn: sqlite3.Connection) -> Wanted:
 
 
 def sync_library(settings: Settings, dats: Mapping[str, Dat], conn: sqlite3.Connection) -> int:
-    """Load MAME 2003-Plus metadata and sync the games table from the verified library."""
-    # The metadata files are keyed by MAME names, replayed from MAME 0.78's: MAME's DAT only.
+    """Load metadata and sync the games table from the verified library."""
     meta = load_metadata(settings.metadata_dir, dats[DEFAULT_EMULATOR])
-    return sync_games(conn, settings.library_dir, dats, meta)
+    other_meta = {
+        emulator: load_direct_metadata(settings.metadata_dir, dat)
+        for emulator, dat in dats.items()
+        if emulator != DEFAULT_EMULATOR
+    }
+    return sync_games(conn, settings.library_dir, dats, meta, other_meta=other_meta)
 
 
 def emulator_refusal(settings: Settings, emulator: str) -> str | None:
@@ -41,15 +50,18 @@ def emulator_refusal(settings: Settings, emulator: str) -> str | None:
 def family_held_for(settings: Settings, game_title: str, emulator: str | None) -> str | None:
     """The game so titled that only another emulator's set list can make a set of.
 
-    For a game with no MAME 2003-Plus set in the library: the files on hand may still suit the
-    emulator being chosen. It is named by its MAME title, and must have a stand-in there.
+    Checks MAME games with a stand-in on `emulator` first, then games that exist only on
+    `emulator` with no MAME family at all.
     """
     if emulator in (None, DEFAULT_EMULATOR):
         return None
     dats = load_dats(settings)
-    mame = dats[DEFAULT_EMULATOR]
+    mame, other = dats[DEFAULT_EMULATOR], dats[emulator]
     families = families_titled(mame, game_title)
-    return min(standins(mame, dats[emulator], families), default=None)
+    found = min(standins(mame, other, families), default=None)
+    if found is not None:
+        return found
+    return min(fbneo_only_families_titled(mame, other, game_title), default=None)
 
 
 def awaited_bios(
@@ -59,7 +71,7 @@ def awaited_bios(
     if emulator == DEFAULT_EMULATOR or emulator not in dats:
         return []
     dat, folder = dats[emulator], emulator_dir(settings.library_dir, emulator)
-    names = standins(dats[DEFAULT_EMULATOR], dat, [family]).get(family, ())
+    names = sets_for_family(dats[DEFAULT_EMULATOR], dat, family)
     waiting = [dat.games[n] for n in names if not bios_ready(dat.games[n], dat, folder)]
     return sorted({dat.bios_of(g).name for g in waiting})
 
@@ -73,7 +85,11 @@ def awaited_bios_notes(settings: Settings, conn: sqlite3.Connection, game_title:
     """After a refusal: if the game so titled is only waiting for a BIOS, say which."""
     try:
         dats = load_dats(settings)
-        families = families_titled(dats[DEFAULT_EMULATOR], game_title)
+        mame = dats[DEFAULT_EMULATOR]
+        families = set(families_titled(mame, game_title))
+        for emu, dat in dats.items():
+            if emu != DEFAULT_EMULATOR:
+                families |= fbneo_only_families_titled(mame, dat, game_title)
         notes = []
         for family, emulator in emulator_choices(conn).items():
             if family not in families:
