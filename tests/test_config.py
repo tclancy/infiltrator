@@ -234,8 +234,14 @@ WITH_ROMM = BASE + 'romm_url = "http://romm:8080"\n'
 TOKEN = {"INFILTRATOR_ROMM_TOKEN": "rmm_x"}
 
 
-def test_the_shelf_collection_is_off_unless_configured(tmp_path):
-    assert load_settings(env=TOKEN, config_file=_toml(tmp_path, WITH_ROMM)).romm_collection is None
+def test_the_shelf_collection_defaults_to_on_the_shelf(tmp_path):
+    assert (
+        load_settings(env={}, config_file=_toml(tmp_path, BASE)).romm_collection == "On the shelf"
+    )
+    assert (
+        load_settings(env=TOKEN, config_file=_toml(tmp_path, WITH_ROMM)).romm_collection
+        == "On the shelf"
+    )
 
 
 def test_the_shelf_collection_comes_from_toml(tmp_path):
@@ -259,6 +265,19 @@ def test_the_shelf_collection_can_be_overridden_by_the_environment(tmp_path):
 )
 def test_a_shelf_collection_without_romm_is_refused(tmp_path, body, env):
     with pytest.raises(ValueError, match="romm_collection needs romm_url and a RomM token"):
+        load_settings(env=env, config_file=_toml(tmp_path, body))
+
+
+@pytest.mark.parametrize(
+    ("body", "env"),
+    [
+        (WITH_ROMM + 'romm_collection = ""\n', TOKEN),
+        (WITH_ROMM + 'romm_collection = "   "\n', TOKEN),
+        (WITH_ROMM, {"INFILTRATOR_ROMM_COLLECTION": "  ", **TOKEN}),
+    ],
+)
+def test_an_empty_shelf_collection_is_refused(tmp_path, body, env):
+    with pytest.raises(ValueError, match="romm_collection cannot be empty"):
         load_settings(env=env, config_file=_toml(tmp_path, body))
 
 

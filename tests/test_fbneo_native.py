@@ -190,14 +190,16 @@ def test_fbneo_only_game_end_to_end_lifecycle(fbneo_native_tv):
     assert issue.exit_code == 0, issue.output
     assert "Only In FBNeo on sabrina: audio pop" in run("issue", "list").output
 
-    # Shelf drop and add work by title.
+    # Shelf drop and add work by title (RomM's folder keeps the verified set).
     dropped = run("shelf", "drop", "tom", "Only In FBNeo")
     assert dropped.exit_code == 0, dropped.output
-    assert on_tv(fb_shelf) == []
+    assert "Only In FBNeo" not in run("shelf", "show", "tom").output
+    assert on_tv(fb_shelf) == ["fbonly"]
     assert "Only In FBNeo" in run("shelf", "drops", "tom").output
 
     readded = run("shelf", "add", "tom", "Only In FBNeo")
     assert readded.exit_code == 0, readded.output
+    assert "Only In FBNeo" in run("shelf", "show", "tom").output
     assert on_tv(fb_shelf) == ["fbonly"]
 
     # Removing tuning takes the FBNeo-only game off the shelf and TV.

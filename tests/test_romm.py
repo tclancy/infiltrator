@@ -60,8 +60,6 @@ class FakeRomm:
             return self._scan(payload)
         if path == "/api/tasks/scan-1":
             return {"task_id": "scan-1", "status": self.states.pop(0) if self.states else DONE}
-        if path == "/api/tasks/run/cleanup_missing_roms":
-            return {"task_id": "clean-1", "status": "queued"}
         if path == "/api/roms":
             return self._roms_page(query)
         if path == "/api/collections":
@@ -139,39 +137,36 @@ def client(fake, **kw):
     return RommClient("http://romm:8080", "rmm_t", request=fake, sleep=lambda s: None, **kw)
 
 
-def test_scan_then_wait_then_purge_missing_for_arcade_only():
+def test_scan_platform_finds_id_scans_and_waits_without_purging():
     fake = FakeRomm()
-    client(fake).refresh_platform("arcade")
+    assert client(fake).scan_platform("arcade") == 7
     assert [(m, u.removeprefix("http://romm:8080")) for m, u, _ in fake.calls] == [
         ("GET", "/api/platforms"),
         ("POST", "/api/tasks/scan"),
         ("GET", "/api/tasks/scan-1"),
         ("GET", "/api/tasks/scan-1"),
         ("GET", "/api/tasks/scan-1"),
-        ("POST", "/api/tasks/run/cleanup_missing_roms"),
     ]
     assert fake.calls[1][2] == {"type": "quick", "platforms": [7]}
-    assert fake.calls[-1][2] == {"platform_ids": [7]}
+    assert fake.cleanups() == []
 
 
-def test_failed_scan_raises_and_purges_nothing():
+def test_failed_scan_raises():
     fake = FakeRomm(scan_states=("started", "failed"))
     with pytest.raises(RommError, match="failed"):
-        client(fake).refresh_platform("arcade")
-    assert not any(u.endswith("cleanup_missing_roms") for _m, u, _b in fake.calls)
+        client(fake).scan_platform("arcade")
 
 
-def test_scan_that_never_ends_times_out_and_purges_nothing():
+def test_scan_that_never_ends_times_out():
     fake = FakeRomm(scan_states=["started"] * 100)
     with pytest.raises(RommError, match="still"):
-        client(fake, scan_timeout=10, poll_seconds=2).refresh_platform("arcade")
-    assert not any(u.endswith("cleanup_missing_roms") for _m, u, _b in fake.calls)
+        client(fake, scan_timeout=10, poll_seconds=2).scan_platform("arcade")
 
 
 def test_unknown_platform_raises():
     fake = FakeRomm(platforms=[{"id": 2, "fs_slug": "nes"}])
     with pytest.raises(RommError, match="arcade"):
-        client(fake).refresh_platform("arcade")
+        client(fake).scan_platform("arcade")
 
 
 def test_scan_already_running_is_retried_until_romm_accepts():
@@ -184,9 +179,9 @@ def test_scan_already_running_is_retried_until_romm_accepts():
             raise HTTPError(url, 409, "scan in flight", {}, None)
         return fake(method, url, headers, body)
 
-    client(request).refresh_platform("arcade")
+    assert client(request).scan_platform("arcade") == 7
     assert sum(u.endswith("/api/tasks/scan") for _m, u, _b in fake.calls) == 3
-    assert fake.calls[-1][1].endswith("cleanup_missing_roms")
+    assert fake.cleanups() == []
 
 
 def test_other_http_errors_are_not_retried():
@@ -196,7 +191,7 @@ def test_other_http_errors_are_not_retried():
         return FakeRomm()(method, url, headers, body)
 
     with pytest.raises(HTTPError):
-        client(request).refresh_platform("arcade")
+        client(request).scan_platform("arcade")
 
 
 def paths(fake):
@@ -205,7 +200,7 @@ def paths(fake):
 
 def test_a_platform_romm_has_not_met_gets_one_scan_of_every_folder_first():
     fake = FakeRomm(found=[{"id": 9, "fs_slug": "fbneo"}])
-    client(fake).refresh_platform("fbneo")
+    assert client(fake).scan_platform("fbneo") == 9
     assert paths(fake) == [
         ("GET", "/api/platforms", None),
         ("POST", "/api/tasks/scan", {"type": "quick"}),
@@ -215,23 +210,21 @@ def test_a_platform_romm_has_not_met_gets_one_scan_of_every_folder_first():
         ("GET", "/api/tasks/scan-1", None),
         ("GET", "/api/tasks/scan-1", None),
         ("GET", "/api/tasks/scan-1", None),
-        ("POST", "/api/tasks/run/cleanup_missing_roms", {"platform_ids": [9]}),
     ]
 
 
 def test_a_known_platform_gets_no_scan_of_every_folder():
     fake = FakeRomm(found=[{"id": 9, "fs_slug": "fbneo"}])
-    client(fake).refresh_platform("arcade")
+    client(fake).scan_platform("arcade")
     assert {"type": "quick"} not in [b for _m, _u, b in fake.calls]
 
 
-def test_a_platform_still_unknown_after_the_scan_raises_after_one_scan_and_purges_nothing():
+def test_a_platform_still_unknown_after_the_scan_raises_after_one_scan():
     fake = FakeRomm(platforms=[{"id": 2, "fs_slug": "nes"}])
     with pytest.raises(RommError, match="fbneo"):
-        client(fake).refresh_platform("fbneo")
+        client(fake).scan_platform("fbneo")
     scans = [b for _m, u, b in fake.calls if u.endswith("/api/tasks/scan")]
     assert scans == [{"type": "quick"}]
-    assert not any(u.endswith("cleanup_missing_roms") for _m, u, _b in fake.calls)
 
 
 def test_the_scan_of_every_folder_waits_out_one_in_flight_too():
@@ -244,18 +237,14 @@ def test_the_scan_of_every_folder_waits_out_one_in_flight_too():
             raise HTTPError(url, 409, "scan in flight", {}, None)
         return fake(method, url, headers, body)
 
-    client(request).refresh_platform("fbneo")
-    assert fake.calls[-1][2] == {"platform_ids": [9]}
+    assert client(request).scan_platform("fbneo") == 9
 
 
-# Scanning without the cleanup, listing ROMs, and keeping a collection.
+def test_romm_client_has_no_legacy_purge_method():
+    assert not hasattr(RommClient, "refresh_platform")
 
 
-def test_scanning_a_platform_waits_for_the_scan_and_purges_nothing():
-    fake = FakeRomm()
-    assert client(fake).scan_platform("arcade") == 7
-    assert [u for _m, u, _b in paths(fake)][-1] == "/api/tasks/scan-1"
-    assert fake.cleanups() == []
+# Listing ROMs and keeping a collection.
 
 
 def rom(rom_id, fs_name, platform_id=7, **extra):

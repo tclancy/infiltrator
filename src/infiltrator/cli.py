@@ -173,7 +173,7 @@ def _tell_romm_or_shrug(settings: Settings, conn: sqlite3.Connection, verbose: b
 def _sync_tv_or_shrug(config: Settings, conn: sqlite3.Connection, verbose: bool) -> None:
     try:
         _library_ready(config)
-        sync_tv(config, load_dats(config), conn)
+        sync_tv(config, conn)
     except Exception as err:
         _shrug_tv(err, verbose)
 
@@ -260,7 +260,7 @@ def sieve(verbose: Verbose = False) -> None:
         raise _give_up(err, verbose) from err
     _echo_sieved(dats, report, verbose)
     with _or_try_again_later(verbose):
-        sync_tv(settings, dats, conn)
+        sync_tv(settings, conn)
 
 
 @app.command()
@@ -280,10 +280,10 @@ def _format_utc(ts: str) -> str:
 
 
 def _romm_status(settings: Settings, pending: bool) -> str:
-    coll = f" (collection: {settings.romm_collection})" if settings.romm_collection else ""
     if not romm_configured(settings):
         return "not configured (pending)" if pending else "not configured"
-    return f"pending{coll}" if pending else f"synced{coll}"
+    state = "pending" if pending else "synced"
+    return f"{state} (collection: {settings.romm_collection})"
 
 
 def _echo_library_counts(conn: sqlite3.Connection) -> None:
@@ -562,13 +562,12 @@ def play(persona: str, new: New = False, days: Days = None, verbose: Verbose = F
     who = _persona(conn, persona)
     with _or_try_again_later(verbose):
         _library_ready(settings)
-        dats = load_dats(settings)
         preflight(settings)
         set_tv_persona(conn, persona)
         shown = shown_emulators(settings)
         settle_emulators(conn, who, shown, budget=settings.budget)
         fill_shelf(conn, who, settings.shelf_size, emulators=shown, budget=settings.budget)
-        publish_tv(settings, dats, conn)
+        publish_tv(settings, conn)
     _tell_romm_or_shrug(settings, conn, verbose)
     shelf_show(persona)
 
@@ -585,7 +584,6 @@ def _play_new(persona: str, days: int, verbose: bool) -> None:
     since = window_start(days)
     with _or_try_again_later(verbose):
         _library_ready(settings)
-        dats = load_dats(settings)
         preflight(settings)
         shown = shown_emulators(settings)
         arrived = arrived_keys_since(conn, shown, since)
@@ -598,7 +596,7 @@ def _play_new(persona: str, days: int, verbose: bool) -> None:
         settle_emulators(conn, who, shown, budget=settings.budget)
         set_tv_persona(conn, persona)
         start_demo(conn, since)
-        publish_tv(settings, dats, conn)
+        publish_tv(settings, conn)
     _tell_romm_or_shrug(settings, conn, verbose)
     shelf_show(persona)
 
@@ -615,7 +613,6 @@ def _changing_shelf(
     on_tv = tv_persona(conn) == who.name
     with _or_try_again_later(verbose):
         _library_ready(settings)
-        dats = load_dats(settings) if on_tv else {}
         if on_tv:
             preflight(settings)
         shown = shown_emulators(settings)
@@ -623,7 +620,7 @@ def _changing_shelf(
         yield shown
         if on_tv:
             end_demo(conn)
-            publish_tv(settings, dats, conn)
+            publish_tv(settings, conn)
 
 
 @shelf_app.command("show")

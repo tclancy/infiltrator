@@ -174,7 +174,7 @@ def follow_choice(
     build_choices(settings, conn, dats=dats)
     if not on_emulator(conn, family, emulator):
         sieve_choices(settings, conn, settle_seconds=settle_seconds, dats=dats)
-    sync_tv(settings, dats, conn)
+    sync_tv(settings, conn)
     if on_emulator(conn, family, emulator):
         return None
     return not_yet_note(settings, family, emulator, dats=dats)

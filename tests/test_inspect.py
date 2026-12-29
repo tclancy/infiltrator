@@ -34,7 +34,7 @@ from infiltrator.sizes import MB
 
 runner = CliRunner()
 COLLECTION = "On the shelf"
-MAME_PLATFORM = 1
+MAME_PLATFORM, FBNEO_PLATFORM = 1, 2
 
 
 def run(*args, input=None):
@@ -57,6 +57,14 @@ def tunings():
 
 def on_tv(shelf):
     return sorted(p.stem for p in shelf.iterdir())
+
+
+def tv_shelf(fake, collection=COLLECTION):
+    slugs = {p["id"]: p["fs_slug"] for p in fake.platforms}
+    by_id = {
+        r["id"]: (slugs[r["platform_id"]], r["fs_name"].removesuffix(".zip")) for r in fake.roms
+    }
+    return sorted(by_id[i] for i in fake.members(collection))
 
 
 def stock_drop(drop_dir, *names):
@@ -110,16 +118,23 @@ def tv(home, tmp_path, monkeypatch):
     shelf, bios = tmp_path / "roms" / "arcade", tmp_path / "bios" / "arcade"
     shelf.mkdir(parents=True)
     bios.mkdir(parents=True)
-    monkeypatch.setenv("INFILTRATOR_SHELF_DIR", str(shelf))
-    monkeypatch.setenv("INFILTRATOR_BIOS_DIR", str(bios))
-    refreshed = []
+    for key, value in {
+        "SHELF_DIR": str(shelf),
+        "BIOS_DIR": str(bios),
+        "ROMM_URL": "http://romm:8080",
+        "ROMM_TOKEN": "rmm_t",
+    }.items():
+        monkeypatch.setenv(f"INFILTRATOR_{key}", value)
+    fake = FakeRomm(
+        platforms=[{"id": MAME_PLATFORM, "fs_slug": "arcade"}],
+        folders={MAME_PLATFORM: shelf},
+    )
 
-    class FakeClient:
-        def refresh_platform(self, slug):
-            refreshed.append(slug)
+    def client(settings):
+        return RommClient(settings.romm_url, settings.romm_token, request=fake, sleep=lambda s: 0)
 
-    monkeypatch.setattr("infiltrator.tv.romm_client", lambda settings: FakeClient())
-    return shelf, refreshed
+    monkeypatch.setattr("infiltrator.tv.romm_client", client)
+    return shelf, fake
 
 
 @pytest.fixture
@@ -131,30 +146,36 @@ def fbneo_home(home, disagreeing_fbneo_dat, fbneo_optional_json, monkeypatch):
 
 @pytest.fixture
 def fbneo_tv(fbneo_home, tv, tmp_path, monkeypatch):
+    mame_shelf, fake = tv
     folders = tmp_path / "roms" / "fbneo", tmp_path / "bios" / "fbneo"
     for folder in folders:
         folder.mkdir(parents=True)
     monkeypatch.setenv("INFILTRATOR_FBNEO_SHELF_DIR", str(folders[0]))
     monkeypatch.setenv("INFILTRATOR_FBNEO_BIOS_DIR", str(folders[1]))
+    fake.platforms.append({"id": FBNEO_PLATFORM, "fs_slug": "fbneo"})
+    fake.folders[FBNEO_PLATFORM] = folders[0]
     stock_drop(fbneo_home, "alpha", "delta")
     run("persona", "add", "tom", input="\n\n\n\n\n\n")
     assert run("play", "tom").exit_code == 0
-    return tv[0], folders[0]
+    return mame_shelf, folders[0], fake
 
 
 @pytest.fixture
 def fbneo_only_tv(fbneo_home, tv, tmp_path, monkeypatch):
+    mame_shelf, fake = tv
     folders = tmp_path / "roms" / "fbneo", tmp_path / "bios" / "fbneo"
     for folder in folders:
         folder.mkdir(parents=True)
     monkeypatch.setenv("INFILTRATOR_FBNEO_SHELF_DIR", str(folders[0]))
     monkeypatch.setenv("INFILTRATOR_FBNEO_BIOS_DIR", str(folders[1]))
+    fake.platforms.append({"id": FBNEO_PLATFORM, "fs_slug": "fbneo"})
+    fake.folders[FBNEO_PLATFORM] = folders[0]
     stock_drop(fbneo_home, "delta")
     run("persona", "add", "tom", input="\n\n\n\n\n\n")
     assert run("play", "tom").exit_code == 0
     held = make_zip(fbneo_home / "world.zip", fbneo_chips_for("alpha"))
     assert run("sieve").output == "Nothing new.\n" and held.exists()
-    return tv[0], folders[0], held
+    return mame_shelf, folders[0], held, fake
 
 
 @pytest.fixture
@@ -324,7 +345,7 @@ def test_status_shows_tv_library_counts_and_shelf_budgets(home, tv):
     lines = result.output.splitlines()
     assert lines[0] == "TV: tom"
     assert lines[1] == "Demo: off"
-    assert lines[2] == "RomM: synced"
+    assert lines[2] == f"RomM: synced (collection: {COLLECTION})"
     assert "mame2003-plus  3 games (1 BIOS)" in result.output
     tom_line = next(line for line in lines if "tom (on TV)" in line)
     kids_line = next(line for line in lines if "kids" in line)
@@ -644,32 +665,37 @@ def test_tune_rm_with_and_without_device(fbneo_home):
 
 
 def test_tune_rm_of_fbneo_game_switches_tv_back_to_mame(fbneo_tv):
-    mame_tv, fbneo_folder = fbneo_tv
+    mame_tv, fbneo_folder, fake = fbneo_tv
     tune("Alpha Blaster", "--emulator", "fbneo")
     assert on_tv(mame_tv) == ["delta"] and on_tv(fbneo_folder) == ["alphaua"]
+    assert tv_shelf(fake) == [("arcade", "delta"), ("fbneo", "alphaua")]
 
     result = run("tune", "rm", "Alpha Blaster")
     assert result.exit_code == 0, result.output
     assert result.output == "Removed.\n"
     assert choices() == [] and tunings() == []
     assert on_tv(mame_tv) == ["alpha", "delta"] and on_tv(fbneo_folder) == []
+    assert tv_shelf(fake) == [("arcade", "alpha"), ("arcade", "delta")]
 
 
 def test_tune_rm_of_fbneo_only_game_removes_it_from_tv_without_touching_drop(fbneo_only_tv):
-    mame_tv, fbneo_folder, held = fbneo_only_tv
+    mame_tv, fbneo_folder, held, fake = fbneo_only_tv
     tune("Alpha Blaster", "--emulator", "fbneo")
     assert on_tv(fbneo_folder) == ["alpha"]
+    assert tv_shelf(fake) == [("arcade", "delta"), ("fbneo", "alpha")]
     left_in_drop = make_zip(held.parent / "extra.zip", chips_for("beta"))
 
     result = run("tune", "rm", "Alpha Blaster")
     assert result.exit_code == 0, result.output
     assert result.output == "Removed.\n"
     assert on_tv(fbneo_folder) == [] and on_tv(mame_tv) == ["delta"]
+    assert tv_shelf(fake) == [("arcade", "delta")]
+    assert run("shelf", "show", "tom").output.splitlines() == ["Delta"]
     assert left_in_drop.exists()  # drop folder untouched
 
 
 def test_tune_rm_works_for_game_waiting_on_bios(fbneo_only_tv):
-    _mame_tv, _fbneo_folder, held = fbneo_only_tv
+    _mame_tv, _fbneo_folder, held, _fake = fbneo_only_tv
     make_zip(held.parent / "beta-fb.zip", {"fb-b1.bin": label_bytes("b1")})
     tune("Beta Force", "--emulator", "fbneo")
     # Not in `games` table yet, so tune list shows family name and tune rm accepts title or family

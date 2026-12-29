@@ -1,4 +1,4 @@
-"""Make RomM's folders show the shelf: hardlinks into the library, nothing else.
+"""Make RomM's folders mirror the verified library: hardlinks into the library, nothing else.
 
 A file in a published folder is ours when it is the library file of the same
 name (same inode). Ours and unwanted: unlinked. Anything that isn't ours stops
