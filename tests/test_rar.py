@@ -170,6 +170,27 @@ def test_rar_left_alone_when_no_extractor_is_installed(env, monkeypatch):
     assert drop_files(settings) == {"alpha.rar"}
 
 
+def test_nested_rar_cache_does_not_collide_across_zips_with_same_member_name(
+    env, tmp_path, monkeypatch
+):
+    _fake_rar_from_zip(monkeypatch)
+    settings, dats = env
+    foreign_rar = make_zip(tmp_path / "foreign.rar", {"readme.txt": b"not a rom"})
+    arcade_rar = make_zip(tmp_path / "arcade.rar", chips_for("alpha"))
+    zip_a = make_zip(settings.drop_dir / "a.zip", {"inner.rar": foreign_rar.read_bytes()})
+    zip_b = make_zip(settings.drop_dir / "b.zip", {"inner.rar": arcade_rar.read_bytes()})
+
+    # Even if two outer zips share the same inner member name and the first yields
+    # no surviving Chip closures (freeing its opener), each nested archive gets its
+    # own cache key.
+    sources = {s.path: s for s in scan.scan(settings.drop_dir, dats)}
+    assert sources[zip_a].chips == []
+    assert sources[zip_a].nested_foreign is True
+    assert len(sources[zip_b].chips) == len(chips_for("alpha"))
+    assert sources[zip_b].nested_foreign is False
+    assert len(scan._RAR_CACHE) == 2
+
+
 def test_cli_reports_missing_rar_extractor(tmp_path, synthetic_dat, monkeypatch):
     drop = tmp_path / "drop"
     drop.mkdir()

@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import itertools
 import os
 import shutil
 import subprocess
@@ -135,6 +136,9 @@ def _nested_archive_chips(
     return [], True
 
 
+_NESTED_KEY_COUNTER = itertools.count(1)
+
+
 def _nested_chips(
     known: Known, outer: Callable[[], zipfile.ZipFile], member: str
 ) -> tuple[list[Chip], bool]:
@@ -144,7 +148,9 @@ def _nested_chips(
         with outer() as zf:
             return zf.read(member)
 
-    return _nested_archive_chips(known, f"{id(outer)}:{member}", member, member_bytes)
+    return _nested_archive_chips(
+        known, f"nested-{next(_NESTED_KEY_COUNTER)}:{member}", member, member_bytes
+    )
 
 
 _SEVENZIP_CACHE: dict[str, dict[str, bytes]] = {}

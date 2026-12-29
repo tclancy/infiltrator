@@ -120,10 +120,10 @@ def fbneo_only_sets(mame: Dat, fbneo: Dat) -> dict[str, frozenset[str]]:
     """FBNeo-only family → the FBNeo sets in it (games sharing no ROM with any MAME family).
 
     Uses FBNeo's own family name, prefixed with `<emulator>:` only if an unrelated MAME family
-    already bears that name.
+    or set already bears that name.
     """
     stood_in = set(stands_in_for(mame, fbneo))
-    taken = _mame_families(mame)
+    taken = frozenset(mame.games) | _mame_families(mame)
     found: dict[str, set[str]] = defaultdict(set)
     for game in _games(fbneo):
         if game.name in stood_in:

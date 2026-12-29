@@ -342,3 +342,22 @@ def test_tune_rm_on_colliding_fbneo_only_game_keeps_mame_tuning(
     listed_after = run("tune", "list", "-v").output
     assert "Delta Striker [fbneo:delta] (fbneo) on sabrina: fbneo remap" in listed_after
     assert "Delta [delta]" not in listed_after
+
+
+def test_fbneo_only_family_colliding_with_mame_clone_set_name_is_prefixed(tmp_path, synthetic_dat):
+    """An FBNeo-only family matching a MAME clone set_name (e.g. 'alphab') gets 'fbneo:' prefix."""
+    mame = load_dat(synthetic_dat)
+    assert "alphab" in mame.games
+    assert mame.family(mame.games["alphab"]) == "alpha"
+
+    fb_dat_path = tmp_path / "fb_clone_collision.dat"
+    fb_dat_path.write_text(
+        fbneo_dat_xml(
+            [("alphab", {"description": "Alpha B (FBNeo Exclusive)"}, [("fb.rom", "fb1", {})], "")]
+        )
+    )
+    fbneo = load_dat(fb_dat_path, emulator=FBNEO)
+    native = fbneo_only_sets(mame, fbneo)
+    assert "fbneo:alphab" in native
+    assert "alphab" not in native
+    assert native["fbneo:alphab"] == frozenset({"alphab"})
